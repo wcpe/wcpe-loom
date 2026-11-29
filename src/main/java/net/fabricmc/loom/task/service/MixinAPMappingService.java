@@ -48,8 +48,9 @@ import org.slf4j.LoggerFactory;
 
 import net.fabricmc.loom.LoomGradleExtension;
 import net.fabricmc.loom.LoomNoRemapGradlePlugin;
-import net.fabricmc.loom.internal.LoomProjectData;
 import net.fabricmc.loom.build.mixin.AnnotationProcessorInvoker;
+import net.fabricmc.loom.extension.MixinExtension;
+import net.fabricmc.loom.internal.LoomProjectData;
 import net.fabricmc.loom.util.TinyRemapperHelper;
 import net.fabricmc.loom.util.gradle.GradleUtils;
 import net.fabricmc.loom.util.gradle.SourceSetHelper;
@@ -192,7 +193,13 @@ public class MixinAPMappingService extends Service<MixinAPMappingService.Options
 		}
 
 		if (!containsOutput) {
-			LOGGER.warn("Failed to find mixin mappings {} in task outputs: {}", mixinMappings.getName(), compileTask.getOutputs().getFiles());
+			// 只有登记了 Mixin AP 的源码集才应声明映射输出，其他源码集仍按原逻辑收集已有输出。
+			if (MixinExtension.getMixinInformationContainer(sourceSet) != null) {
+				LOGGER.warn("Failed to find mixin mappings {} in task outputs: {}", mixinMappings.getName(), compileTask.getOutputs().getFiles());
+			} else {
+				LOGGER.debug("Skipping absent mixin mappings {} for unregistered source set {}", mixinMappings.getName(), sourceSet.getName());
+			}
+
 			return null;
 		}
 

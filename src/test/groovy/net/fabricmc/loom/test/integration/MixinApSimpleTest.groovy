@@ -39,12 +39,27 @@ class MixinApSimpleTest extends Specification implements GradleProjectTestTrait 
 	def "build (gradle #version)"() {
 		setup:
 		def gradle = gradleProject(project: "mixinApSimple", version: version)
+		// 在 Loom 配置编译任务之后才登记，制造「已登记但编译任务未声明映射输出」的对照。
+		gradle.buildGradle.append('''
+			afterEvaluate {
+				loom.mixin.add(sourceSets.create('unwiredMixin'), 'unwired-refmap.json')
+			}
+		'''.stripIndent())
 
 		when:
-		def result = gradle.run(task: "build")
+		def result = gradle.run(task: "build", args: ["--warn"])
 
 		then:
 		result.task(":build").outcome == SUCCESS
+		result.task(":remapJar").outcome == SUCCESS
+
+		and: "只对已登记但未声明映射输出的源码集发出告警"
+		def warnings = result.output.readLines().findAll { it.contains("Failed to find mixin mappings ") }
+		!warnings.isEmpty()
+		warnings.every { it.contains(".unwiredMixin.tiny in task outputs:") }
+
+		and: "正常映射仍能参与重映射，并保留打包后的 refmap"
+		gradle.hasOutputZipEntry("fabric-example-mod-1.0.0.jar", "main-refmap0000.json")
 
 		// verify the ref-map name is correctly generated
 		def main = new JarFile(new File(gradle.projectDir, "build/devlibs/fabric-example-mod-1.0.0-dev.jar").absoluteFile)
