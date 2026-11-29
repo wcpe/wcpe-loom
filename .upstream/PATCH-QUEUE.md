@@ -8,7 +8,7 @@
 
 ```
 debian/1.17                         唯一真源：标准 3.0 (quilt) 未应用态
-  ↓  完整 series 共 151 条：132 条历史 + 15 条本次新增 + 4 条旧源码/测试补录
+  ↓  series 随版本累积，当前 153 条
 
 gbp pq import / export               临时补丁工作分支
   ↓  由 series 逐条自动重放，并保留提交 trailer
@@ -19,8 +19,8 @@ dev/1.17-wcpe                       生成的应用视图
 规范要点：
 
 - `debian/1.17` 是唯一补丁真源。补丁文件和 `debian/patches/series` 共同定义标准 quilt 未应用态。
-- 迁移时的 `series` 共 151 条：132 条历史、15 条本次新增、4 条旧源码/测试补录。旧主线已有 132+4 条；
-  这次只把 15 条按 `series` 顺序应用到旧主线。`dev/1.17-wcpe` 是生成的应用视图，不是第二个补丁真源。
+- `series` 随版本累积，当前 153 条。每次发版只把尚未应用的条目按 `series` 顺序追加到主线，
+  历史补丁的文件字节不改动。`dev/1.17-wcpe` 是生成的应用视图，不是第二个补丁真源。
 - 应用视图重放保留每条补丁提交的 `Origin`、`Forwarded`、`Patch-Name` 等 trailer。
 - `gbp pq import` 和 `gbp pq export` 只负责补丁工作分支与未应用态之间的转换。
 - `gbp pq export` 后审阅补丁与 `series` 再提交。上游 `.gitignore` 的 `/*` 会忽略新增的打包文件；
