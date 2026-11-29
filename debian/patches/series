@@ -149,3 +149,5 @@
 0149-fix-test-project.path.patch
 0150-fix-sources-genSources.patch
 0151-fix-test-decompile-cache-genSources.patch
+0152-fix-mixin-Mixin-AP.patch
+0153-test-assets.patch

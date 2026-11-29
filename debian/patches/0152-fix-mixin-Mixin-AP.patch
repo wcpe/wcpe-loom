@@ -1,0 +1,83 @@
+From ee3fd15e5078140403c4f71c48994a454889e8ae Mon Sep 17 00:00:00 2001
+From: wxys233 <1837019522@qq.com>
+Date: Sun, 29 Nov 2026 09:02:16 +0800
+Subject: [PATCH 152/153] =?UTF-8?q?fix(mixin):=20=E5=8F=AA=E5=AF=B9?=
+ =?UTF-8?q?=E5=B7=B2=E7=99=BB=E8=AE=B0=20Mixin=20AP=20=E7=9A=84=E6=BA=90?=
+ =?UTF-8?q?=E7=A0=81=E9=9B=86=E5=91=8A=E8=AD=A6?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+未登记 Mixin AP 的源码集本就不会产出映射输出，此前仍按「未在任务输出中找到」告警，
+在没有启用 Mixin 的工程里刷出与真实配置错误无法区分的噪声。
+
+改为按源码集是否登记了 Mixin 信息容器决定级别：登记但缺输出仍告警，未登记降为调试日志，
+映射收集行为不变。集成测试覆盖两种情况并断言映射仍参与重映射、refmap 正常打包。
+
+Origin: vendor, wcpe-loom
+Forwarded: no
+Patch-Name: mixin-ap-warn-registered-only
+
+diff --git a/src/main/java/net/fabricmc/loom/task/service/MixinAPMappingService.java b/src/main/java/net/fabricmc/loom/task/service/MixinAPMappingService.java
+index 50cdfa99b11bbe9f09730788dd647a022dcba511..d32b411c13c3bdc9caf64466c959df3b5eefe61c 100644
+--- a/src/main/java/net/fabricmc/loom/task/service/MixinAPMappingService.java
++++ b/src/main/java/net/fabricmc/loom/task/service/MixinAPMappingService.java
+@@ -48,8 +48,9 @@ import org.slf4j.LoggerFactory;
+ 
+ import net.fabricmc.loom.LoomGradleExtension;
+ import net.fabricmc.loom.LoomNoRemapGradlePlugin;
+-import net.fabricmc.loom.internal.LoomProjectData;
+ import net.fabricmc.loom.build.mixin.AnnotationProcessorInvoker;
++import net.fabricmc.loom.extension.MixinExtension;
++import net.fabricmc.loom.internal.LoomProjectData;
+ import net.fabricmc.loom.util.TinyRemapperHelper;
+ import net.fabricmc.loom.util.gradle.GradleUtils;
+ import net.fabricmc.loom.util.gradle.SourceSetHelper;
+@@ -192,7 +193,13 @@ public class MixinAPMappingService extends Service<MixinAPMappingService.Options
+ 		}
+ 
+ 		if (!containsOutput) {
+-			LOGGER.warn("Failed to find mixin mappings {} in task outputs: {}", mixinMappings.getName(), compileTask.getOutputs().getFiles());
++			// 只有登记了 Mixin AP 的源码集才应声明映射输出，其他源码集仍按原逻辑收集已有输出。
++			if (MixinExtension.getMixinInformationContainer(sourceSet) != null) {
++				LOGGER.warn("Failed to find mixin mappings {} in task outputs: {}", mixinMappings.getName(), compileTask.getOutputs().getFiles());
++			} else {
++				LOGGER.debug("Skipping absent mixin mappings {} for unregistered source set {}", mixinMappings.getName(), sourceSet.getName());
++			}
++
+ 			return null;
+ 		}
+ 
+diff --git a/src/test/groovy/net/fabricmc/loom/test/integration/MixinApSimpleTest.groovy b/src/test/groovy/net/fabricmc/loom/test/integration/MixinApSimpleTest.groovy
+index ed0aaa9b29c3c8eee94757318f71340a4a165ea2..a6713c55d7f9b4d6b6a59cd16aed51da02547bed 100644
+--- a/src/test/groovy/net/fabricmc/loom/test/integration/MixinApSimpleTest.groovy
++++ b/src/test/groovy/net/fabricmc/loom/test/integration/MixinApSimpleTest.groovy
+@@ -39,12 +39,27 @@ class MixinApSimpleTest extends Specification implements GradleProjectTestTrait
+ 	def "build (gradle #version)"() {
+ 		setup:
+ 		def gradle = gradleProject(project: "mixinApSimple", version: version)
++		// 在 Loom 配置编译任务之后才登记，制造「已登记但编译任务未声明映射输出」的对照。
++		gradle.buildGradle.append('''
++			afterEvaluate {
++				loom.mixin.add(sourceSets.create('unwiredMixin'), 'unwired-refmap.json')
++			}
++		'''.stripIndent())
+ 
+ 		when:
+-		def result = gradle.run(task: "build")
++		def result = gradle.run(task: "build", args: ["--warn"])
+ 
+ 		then:
+ 		result.task(":build").outcome == SUCCESS
++		result.task(":remapJar").outcome == SUCCESS
++
++		and: "只对已登记但未声明映射输出的源码集发出告警"
++		def warnings = result.output.readLines().findAll { it.contains("Failed to find mixin mappings ") }
++		!warnings.isEmpty()
++		warnings.every { it.contains(".unwiredMixin.tiny in task outputs:") }
++
++		and: "正常映射仍能参与重映射，并保留打包后的 refmap"
++		gradle.hasOutputZipEntry("fabric-example-mod-1.0.0.jar", "main-refmap0000.json")
+ 
+ 		// verify the ref-map name is correctly generated
+ 		def main = new JarFile(new File(gradle.projectDir, "build/devlibs/fabric-example-mod-1.0.0-dev.jar").absoluteFile)
