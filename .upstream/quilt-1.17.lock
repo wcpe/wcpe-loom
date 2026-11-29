@@ -1,27 +1,14 @@
 {
   "format": 1,
   "upstream": "026ce8305cb7eabc85d918d9be99d6ba95a0900b",
-  "packaging": "c135fd153be49a53c89e94d56e3427d11781975f",
-  "quilt_tree": "2efcec543ca7144bb30c3f1e444eaa50315cf9c6",
-  "view_parent": "ae14aa1cc912156956227a88736be85148ed4b4e",
-  "view_end": "21cf87f07e81841df781350a226bf2335bf5881b",
-  "metadata_end": "03d982740f621e1ab5a0b2926588340689a393cb",
+  "packaging": "6dadef8ac45743c8d0072d5a4316aca4208aeac7",
+  "quilt_tree": "d31691050aca82002173a41ed3f41580478aed7c",
+  "view_parent": "d86e10e316c1d314be0d30e30f1c30c65dc02fda",
+  "view_end": "99b47c00026dda0357e43a160b4c340dcac67cba",
+  "metadata_end": "99b47c00026dda0357e43a160b4c340dcac67cba",
   "view_items": [
-    "0133-fix-forge.patch",
-    "0134-fix-forge.patch",
-    "0135-fix-forge.patch",
-    "0136-fix-forge.patch",
-    "0137-fix-forge.patch",
-    "0138-fix-mcp.patch",
-    "0139-fix-forge.patch",
-    "0140-fix-forge.patch",
-    "0141-fix-forge.patch",
-    "0142-fix-forge.patch",
-    "0143-feat-forge.patch",
-    "0144-fix-cache.patch",
-    "0145-test-forge.patch",
-    "0146-chore-forge.patch",
-    "0147-fix-forge.patch"
+    "0152-fix-mixin-Mixin-AP.patch",
+    "0153-test-assets.patch"
   ],
   "overlays": {
     ".github/release.yml": [
@@ -58,7 +45,7 @@
       ],
       [
         "100644",
-        "a29c50016a814329c4734be918b98c8da6034c73"
+        "cc6f0b7d6075507674c3f6e524068cf115f23d63"
       ]
     ],
     ".gitignore": [
@@ -78,7 +65,7 @@
       ],
       [
         "100644",
-        "467eee05d003a6f5141920279f0729a66d3d0de3"
+        "6108c71a5dd922abaf024ac7ec7e8f7d92ab4fe2"
       ]
     ],
     ".upstream/README.md": [
@@ -88,7 +75,7 @@
       ],
       [
         "100644",
-        "729a6655646c7c57daa3bca0164a862de2089e0d"
+        "eb60b625ad840410fb975b4e49729d3480da0e5e"
       ]
     ],
     ".upstream/migration-1.17.md": [
@@ -150,6 +137,13 @@
         "9c115560df5a9dfea69bd7c6a180cda7dd7c7ff8"
       ]
     ],
+    ".upstream/releases/wcpe-v1.17.24.md": [
+      null,
+      [
+        "100644",
+        "afe4db145743286cb88a705476bd0c77c0789b64"
+      ]
+    ],
     "AGENTS.md": [
       [
         "100644",
@@ -157,14 +151,14 @@
       ],
       [
         "100644",
-        "826171c5cc4a83f0895d9b79119774a3441e623a"
+        "b96470ad3c4f98d7cc4c995fdfb53ed75853cd67"
       ]
     ],
     "CLAUDE.md": [
       null,
       [
         "100644",
-        "ef49d824c652b5746ae647ffc28d700e57a3d3a7"
+        "5b903b1d13f9f634245fe0199b715215df53d6cc"
       ]
     ],
     "README.md": [
@@ -174,7 +168,7 @@
       ],
       [
         "100644",
-        "1e13b63681d8c3c0da2c19d0f8b4c5d1c55a217a"
+        "ffa669e598dff9baf2565537636ac3e126fe553a"
       ]
     ],
     "build.gradle": [
@@ -208,7 +202,7 @@
       ],
       [
         "100644",
-        "dbe18b8f9d370aff9f657fe3cbb7bbf369204bbe"
+        "49d20a0f3e0a4e66aa8b276338699c6ff4cb8b46"
       ]
     ],
     "scripts/tests/gen-release-notes-test.sh": [
@@ -216,6 +210,20 @@
       [
         "100755",
         "b0747baf99fcd7c535a6ee3b285169989379a4dd"
+      ]
+    ],
+    "scripts/tests/verify-quilt-view-test.py": [
+      null,
+      [
+        "100644",
+        "f88280a5967d4e5bafde58bf644e8959304ca6db"
+      ]
+    ],
+    "scripts/verify-quilt-view.py": [
+      null,
+      [
+        "100644",
+        "36058c71b5860ccde2f1617c6c15e648c98e3bb5"
       ]
     ],
     "src/test/groovy/net/fabricmc/loom/test/util/GradleProjectTestTrait.groovy": [

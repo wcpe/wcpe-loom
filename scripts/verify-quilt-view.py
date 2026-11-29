@@ -418,6 +418,9 @@ class Verifier:
 		metadata_entries = {path: entry for path, entry in self.git.tree_entries(lock["metadata_end"]).items() if entry[1] != "tree"}
 		expected = {}
 		for path in sorted(quilt_entries.keys() | metadata_entries.keys()):
+			# 锁文件是队列自身的描述，不是被覆盖的构件；它出现在任一侧都不参与对账。
+			if path == LOCK_PATH:
+				continue
 			left, right = quilt_entries.get(path), metadata_entries.get(path)
 			if left == right:
 				continue
