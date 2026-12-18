@@ -1,0 +1,164 @@
+From: wxys233 <1837019522@qq.com>
+Date: Fri, 18 Dec 2026 20:05:58 +0000
+Subject: =?utf-8?b?W1BBVENIIDE1NC8xNTRdIGZpeChmb3JnZSk6IHByZS1wYXRjaCDouqs=?=
+ =?utf-8?b?5Lu96ZSu5pS55Li66Lev5b6E5peg5YWz55qE5YaF5a655oyH57q5?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+v2 虽按输入字节计算 SHA-256，但仍把 Gradle User Home 下的绝对路径拼进身份键；同一份缓存被复制或迁移位置后会被误判成另一代，导致整条 Forge MCP 链重复执行。
+
+改为 v3：键只记录输入文件名与完整内容摘要，绝对路径不参与命中判定，同时保留输入文件名以避免同字节文件被静默换名复用。新增跨绝对路径复用、换名拒用与键不含绝对路径的单元测试。
+
+Origin: vendor, wcpe-loom
+Forwarded: not-needed
+Patch-Name: forge-prepatch-path-independent-key
+---
+ .../loom/pipeline/ForgePrePatchJarReuse.java       | 39 +++++++++++++---------
+ .../unit/pipeline/ForgePrePatchJarReuseTest.groovy | 29 +++++++++++++++-
+ 2 files changed, 51 insertions(+), 17 deletions(-)
+
+diff --git a/src/main/java/net/fabricmc/loom/pipeline/ForgePrePatchJarReuse.java b/src/main/java/net/fabricmc/loom/pipeline/ForgePrePatchJarReuse.java
+index a6adb2d..00cab94 100644
+--- a/src/main/java/net/fabricmc/loom/pipeline/ForgePrePatchJarReuse.java
++++ b/src/main/java/net/fabricmc/loom/pipeline/ForgePrePatchJarReuse.java
+@@ -73,7 +73,7 @@ import net.fabricmc.loom.util.cache.JarReusability;
+  *       （{@code mcp-rename} / {@code mcp-unobfuscated} / {@code neoforge-installer-tools}）、平台、
+  *       Minecraft 版本、Forge 版本、side（client/server/merged）、中间命名空间。这些量决定「该产出什么」；</li>
+  *   <li><b>输入指纹</b>：决定产物内容的每一件输入文件（MCPConfig 的 zip 与解包出的 {@code config.json}、
+- *       合并后的 srg 映射、vanilla client/server jar、installer tools 的工具 classpath）。</li>
++ *       合并后的 srg 映射、vanilla client/server jar、installer tools 的工具 classpath），按文件名与内容摘要记录。</li>
+  * </ol>
+  *
+  * <p>于是「换 Forge 版本但旧产物还在」被两道锁挡住：新版本的产物路径本身就不同
+@@ -82,7 +82,7 @@ import net.fabricmc.loom.util.cache.JarReusability;
+  * 判据落回「照常执行」。同理，换 MC 版本、改 side、切 NeoForge、换 MCPConfig（步进集合或工具版本变了）都会
+  * 使键失效。
+  *
+- * <p>所有输入均按文件字节流计算完整 SHA-256，不使用大小或修改时间代替摘要。仅修改文件时间不会让键失效；
++ * <p>所有输入均按文件字节流计算完整 SHA-256，不使用大小或修改时间代替摘要。仅修改文件时间或把同一份缓存迁移到另一个绝对位置不会让键失效；
+  * 反过来，即使大小和修改时间未变，换入不同内容也不会命中。
+  *
+  * <h2>产物自身也被钉住</h2>
+@@ -93,10 +93,12 @@ public final class ForgePrePatchJarReuse {
+ 	/**
+ 	 * 判据的格式版本.
+ 	 *
+-	 * <p>v1 只记大文件的大小与修改时间，无法证明历史字节。旧版不迁写；仅当该产物被请求并成功重建后，才记录 v2。
+-	 * 无需人工清理共享缓存目录，未参与本次构建的产物及旁车不受影响。
++	 * <p>v1 只记大文件的大小与修改时间，无法证明历史字节。v2 虽改为完整内容摘要，但仍把输入绝对路径拼进键，
++	 * 同一份字节随 Gradle User Home 迁移或复制后会被误判成另一代。v3 只记录文件名与内容摘要，绝对路径不参与
++	 * 命中判定。旧版不迁写；仅当该产物被请求并成功重建后，才记录 v3。无需人工清理共享缓存目录，未参与本次
++	 * 构建的产物及旁车不受影响。
+ 	 */
+-	public static final String FORMAT = "loom-forge-pre-patch-jar-v2";
++	public static final String FORMAT = "loom-forge-pre-patch-jar-v3";
+ 	private static final String KEY_PREFIX = FORMAT + '|';
+ 
+ 	/** 旁车所在目录名（产物同目录下的隐藏子目录，避免与产物文件名相撞）. */
+@@ -124,42 +126,47 @@ public final class ForgePrePatchJarReuse {
+ 	/**
+ 	 * 把身份前缀与各输入文件的指纹拼成本次执行的键.
+ 	 *
+-	 * <p>输入按绝对路径排序后参与拼接：调用方给的是集合语义（文件集合的迭代顺序不适合当键），而排序保证
+-	 * 同样的输入集合永远得到同样的键。
++	 * <p>输入按文件名与内容摘要排序后参与拼接：调用方给的是集合语义（文件集合的迭代顺序不适合当键），而排序保证
++	 * 同样的输入集合永远得到同样的键。绝对路径只用于读取文件，不写入键；因此同一份输入字节可以在不同
++	 * Gradle User Home 或缓存副本之间复用。
+ 	 *
+ 	 * @param identity 身份前缀（配置期算好的纯值，见类注释）
+ 	 * @param inputs 决定产物内容的输入文件
+ 	 * @return 本次执行的键；有输入不可读时带 {@code incomplete} 标记，永不与记录过的键相等
+ 	 */
+ 	public static String fingerprint(String identity, List<Path> inputs) {
+-		final List<Path> sorted = new ArrayList<>(inputs.size());
++		final List<InputFingerprint> sorted = new ArrayList<>(inputs.size());
+ 
+ 		for (Path input : inputs) {
+ 			final Path normalized = input.toAbsolutePath().normalize();
++			final Path fileName = normalized.getFileName();
++			final InputFingerprint fingerprint = new InputFingerprint(fileName == null ? "" : fileName.toString(),
++					fingerprintOf(normalized));
+ 
+-			if (!sorted.contains(normalized)) {
+-				sorted.add(normalized);
++			if (!sorted.contains(fingerprint)) {
++				sorted.add(fingerprint);
+ 			}
+ 		}
+ 
+-		sorted.sort(Comparator.comparing(Path::toString));
++		sorted.sort(Comparator.comparing(InputFingerprint::name).thenComparing(InputFingerprint::fingerprint));
+ 
+ 		final StringBuilder key = new StringBuilder(KEY_PREFIX).append(identity);
+ 		boolean complete = true;
+ 
+-		for (Path input : sorted) {
+-			final String fingerprint = fingerprintOf(input);
+-
+-			if (MISSING.equals(fingerprint)) {
++		for (InputFingerprint input : sorted) {
++			if (MISSING.equals(input.fingerprint())) {
+ 				complete = false;
+ 			}
+ 
+-			key.append('|').append(input).append('=').append(fingerprint);
++			key.append('|').append(input.name()).append('=').append(input.fingerprint());
+ 		}
+ 
+ 		return complete ? key.toString() : key.append(INCOMPLETE_MARKER).toString();
+ 	}
+ 
++	private record InputFingerprint(String name, String fingerprint) {
++	}
++
+ 	/**
+ 	 * 判据本体：产物是否已经就绪且与 {@code expectedKey} 同代.
+ 	 *
+diff --git a/src/test/groovy/net/fabricmc/loom/test/unit/pipeline/ForgePrePatchJarReuseTest.groovy b/src/test/groovy/net/fabricmc/loom/test/unit/pipeline/ForgePrePatchJarReuseTest.groovy
+index 98de418..36cddf7 100644
+--- a/src/test/groovy/net/fabricmc/loom/test/unit/pipeline/ForgePrePatchJarReuseTest.groovy
++++ b/src/test/groovy/net/fabricmc/loom/test/unit/pipeline/ForgePrePatchJarReuseTest.groovy
+@@ -222,7 +222,7 @@ class ForgePrePatchJarReuseTest extends Specification {
+ 		ForgePrePatchJarReuse.record(output, expectedKey, logger)
+ 
+ 		then:
+-		Files.readString(sidecar).contains("key=loom-forge-pre-patch-jar-v2|")
++		Files.readString(sidecar).contains("key=loom-forge-pre-patch-jar-v3|")
+ 		ForgePrePatchJarReuse.tryReuse(output, expectedKey, logger)
+ 		Checksum.of(unrelatedJar).sha256().matchesStr(originalProduct)
+ 		Files.readString(unrelatedSidecar) == oldContent
+@@ -253,6 +253,33 @@ class ForgePrePatchJarReuseTest extends Specification {
+ 		!Files.exists(ForgePrePatchJarReuse.sidecar(output))
+ 	}
+ 
++	def "同一输入字节位于不同绝对路径时仍可复用"() {
++		given:
++		def relocated = tempDir.resolve("copied-gradle-home/mcp/config.json")
++		Files.createDirectories(relocated.parent)
++		Files.copy(input, relocated)
++		record()
++
++		expect:
++		ForgePrePatchJarReuse.tryReuse(output, key(IDENTITY, [relocated]), Logging.getLogger("test"))
++	}
++
++	def "输入文件名变化时即使字节相同也不按同一输入复用"() {
++		given:
++		def renamed = tempDir.resolve("copied-gradle-home/mcp/renamed-config.json")
++		Files.createDirectories(renamed.parent)
++		Files.copy(input, renamed)
++		record()
++
++		expect:
++		!ForgePrePatchJarReuse.tryReuse(output, key(IDENTITY, [renamed]), Logging.getLogger("test"))
++	}
++
++	def "键不嵌入输入绝对路径"() {
++		expect:
++		!key(IDENTITY, [input]).contains(tempDir.toString())
++	}
++
+ 	def "输入顺序和同一路径的重复写法不影响键"() {
+ 		given:
+ 		def second = writeFile(tempDir.resolve("mcp/joined.tsrg"), "tsrg2 内容")

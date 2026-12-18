@@ -151,3 +151,4 @@
 0151-fix-test-decompile-cache-genSources.patch
 0152-fix-mixin-Mixin-AP.patch
 0153-test-assets.patch
+0154-fix-forge-pre-patch.patch
