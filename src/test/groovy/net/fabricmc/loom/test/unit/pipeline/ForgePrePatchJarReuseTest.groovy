@@ -222,7 +222,7 @@ class ForgePrePatchJarReuseTest extends Specification {
 		ForgePrePatchJarReuse.record(output, expectedKey, logger)
 
 		then:
-		Files.readString(sidecar).contains("key=loom-forge-pre-patch-jar-v2|")
+		Files.readString(sidecar).contains("key=loom-forge-pre-patch-jar-v3|")
 		ForgePrePatchJarReuse.tryReuse(output, expectedKey, logger)
 		Checksum.of(unrelatedJar).sha256().matchesStr(originalProduct)
 		Files.readString(unrelatedSidecar) == oldContent
@@ -251,6 +251,33 @@ class ForgePrePatchJarReuseTest extends Specification {
 		then: "不完整器永远不命中，也不会被写进旁车（否则下次会拿它当真）"
 		!reused
 		!Files.exists(ForgePrePatchJarReuse.sidecar(output))
+	}
+
+	def "同一输入字节位于不同绝对路径时仍可复用"() {
+		given:
+		def relocated = tempDir.resolve("copied-gradle-home/mcp/config.json")
+		Files.createDirectories(relocated.parent)
+		Files.copy(input, relocated)
+		record()
+
+		expect:
+		ForgePrePatchJarReuse.tryReuse(output, key(IDENTITY, [relocated]), Logging.getLogger("test"))
+	}
+
+	def "输入文件名变化时即使字节相同也不按同一输入复用"() {
+		given:
+		def renamed = tempDir.resolve("copied-gradle-home/mcp/renamed-config.json")
+		Files.createDirectories(renamed.parent)
+		Files.copy(input, renamed)
+		record()
+
+		expect:
+		!ForgePrePatchJarReuse.tryReuse(output, key(IDENTITY, [renamed]), Logging.getLogger("test"))
+	}
+
+	def "键不嵌入输入绝对路径"() {
+		expect:
+		!key(IDENTITY, [input]).contains(tempDir.toString())
 	}
 
 	def "输入顺序和同一路径的重复写法不影响键"() {
