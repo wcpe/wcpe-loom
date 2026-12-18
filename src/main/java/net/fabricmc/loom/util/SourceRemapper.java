@@ -29,9 +29,11 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import org.cadixdev.lorenz.MappingSet;
@@ -65,8 +67,12 @@ public class SourceRemapper {
 	private String from;
 	private String to;
 	private final List<Consumer<ProgressLogger>> remapTasks = new ArrayList<>();
+	private final Set<RemapKey> scheduledRemapKeys = new HashSet<>();
 
 	private Mercury mercury;
+
+	private record RemapKey(Path source, Path destination, boolean reproducibleFileOrder, boolean preserveFileTimestamps) {
+	}
 
 	public SourceRemapper(Project project, ServiceFactory serviceFactory, boolean toNamed) {
 		this(project, serviceFactory, toNamed ? LoomGradleExtension.get(project).getProductionNamespace().get() : "named", !toNamed ? LoomGradleExtension.get(project).getProductionNamespace().get() : "named");
@@ -80,8 +86,37 @@ public class SourceRemapper {
 	}
 
 	public void scheduleRemapSources(File source, File destination, boolean reproducibleFileOrder, boolean preserveFileTimestamps, Runnable completionCallback) {
+		scheduleRemapSources(source, destination, reproducibleFileOrder, preserveFileTimestamps, () -> true, completionCallback);
+	}
+
+	/**
+	 * 登记一次 mod 源码重映射，执行前重新确认缓存仍未就绪.
+	 *
+	 * <p>compile/runtime 两条复制配置会发现同一条 mod，并行配置的不同项目也可能在缓存落盘前
+	 * 同时登记同一条产物。登记键只在同一项目内去掉完全重复的请求；跨项目的等待者靠
+	 * {@code remapRequired} 在取到 mod-deps 锁后重检，避免把同一份 Mercury 结果重复计算多遍。
+	 */
+	public void scheduleRemapSources(File source, File destination, boolean reproducibleFileOrder, boolean preserveFileTimestamps,
+			BooleanSupplier remapRequired, Runnable completionCallback) {
+		final RemapKey remapKey = new RemapKey(
+				source.getAbsoluteFile().toPath().normalize(),
+				destination.getAbsoluteFile().toPath().normalize(),
+				reproducibleFileOrder,
+				preserveFileTimestamps
+		);
+
+		if (!scheduledRemapKeys.add(remapKey)) {
+			project.getLogger().info("Skipping duplicate mod sources remapping for {}", source);
+			return;
+		}
+
 		remapTasks.add((logger) -> {
 			try {
+				if (!remapRequired.getAsBoolean()) {
+					project.getLogger().info("Skipping mod sources remapping for {}: cache became reusable while waiting", source);
+					return;
+				}
+
 				logger.progress("remapping sources - " + source.getName());
 				Files.deleteIfExists(destination.toPath());
 				remapSourcesInner(source, destination);

@@ -596,13 +596,14 @@ public class ModConfigurationRemapper {
 		if (dependency.isCacheInvalid(project, "sources") || extension.refreshDeps()) {
 			final Path output = dependency.getWorkingFile(project, "sources");
 
-			sourceRemapper.scheduleRemapSources(sourcesInput.toFile(), output.toFile(), false, true, () -> {
-				try {
-					dependency.copyToCache(project, output, "sources");
-				} catch (IOException e) {
-					throw new UncheckedIOException("Failed to apply sources to local cache for: " + dependency, e);
-				}
-			});
+			sourceRemapper.scheduleRemapSources(sourcesInput.toFile(), output.toFile(), false, true,
+					() -> dependency.isCacheInvalid(project, "sources") || extension.refreshDeps(), () -> {
+						try {
+							dependency.copyToCache(project, output, "sources");
+						} catch (IOException e) {
+							throw new UncheckedIOException("Failed to apply sources to local cache for: " + dependency, e);
+						}
+					});
 		}
 	}
 

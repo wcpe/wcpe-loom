@@ -135,13 +135,16 @@ class ModSourcesColdCacheTest extends Specification implements GradleProjectTest
 
 		when: "把工作目录删掉（覆盖「目标目录不存在时也要能产出」），再做一次相同的构建"
 		deleteQuietly(new File(gradle.projectDir, WORKING_DIR))
-		def warm = gradle.run(task: "printNamedMinecraftJars", configurationCache: false)
+		def warm = gradle.run(task: "printNamedMinecraftJars", configurationCache: false, args: ["--info"])
 		def remappedSources = modSourcesOutputs(gradle.projectDir)
 
 		then: "这次不再跳过，并且写出了一个可读的源码包（跳过不等于把功能关掉）"
 		!warm.output.contains(SourceRemapper.SKIPPED_LOG_MARKER)
 		!remappedSources.isEmpty()
 		remappedSources.every { javaEntryCount(it) > 0 }
+		// modImplementation 同时进 compile/runtime 两条复制配置；同一条 sources 只允许真正计算一次。
+		warm.output.count(":remapping source jar") == 1
+		warm.output.count("Skipping duplicate mod sources remapping") == 1
 	}
 
 	/** 从构建输出里取出 named MC jar 的路径. */
