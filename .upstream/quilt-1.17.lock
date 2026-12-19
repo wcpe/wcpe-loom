@@ -1,14 +1,14 @@
 {
   "format": 1,
   "upstream": "026ce8305cb7eabc85d918d9be99d6ba95a0900b",
-  "packaging": "6dadef8ac45743c8d0072d5a4316aca4208aeac7",
-  "quilt_tree": "d31691050aca82002173a41ed3f41580478aed7c",
-  "view_parent": "d86e10e316c1d314be0d30e30f1c30c65dc02fda",
-  "view_end": "99b47c00026dda0357e43a160b4c340dcac67cba",
-  "metadata_end": "99b47c00026dda0357e43a160b4c340dcac67cba",
+  "packaging": "9258aa7e7ab81503c9c18a0b6eba1a7dd22439a4",
+  "quilt_tree": "5d5538e6b52026178b6ee13d50d325c20c1c038d",
+  "view_parent": "b2e449d257263205902726175cf4ebe62c85263c",
+  "view_end": "98e53844677e68afe7ee37f9c8c92e07048bc2e1",
+  "metadata_end": "ad8e290f5187a3d19ad894f558984ec83b95a461",
   "view_items": [
-    "0152-fix-mixin-Mixin-AP.patch",
-    "0153-test-assets.patch"
+    "0154-fix-forge-pre-patch.patch",
+    "0155-mod-sources-recheck.patch"
   ],
   "overlays": {
     ".github/release.yml": [
@@ -65,7 +65,7 @@
       ],
       [
         "100644",
-        "6108c71a5dd922abaf024ac7ec7e8f7d92ab4fe2"
+        "f30f4164025a97d408ee42c2ea9a6316e49d2daf"
       ]
     ],
     ".upstream/README.md": [
@@ -75,7 +75,7 @@
       ],
       [
         "100644",
-        "eb60b625ad840410fb975b4e49729d3480da0e5e"
+        "545108bc1009d715d78b1f03e060232415672594"
       ]
     ],
     ".upstream/migration-1.17.md": [
@@ -144,6 +144,13 @@
         "afe4db145743286cb88a705476bd0c77c0789b64"
       ]
     ],
+    ".upstream/releases/wcpe-v1.17.25.md": [
+      null,
+      [
+        "100644",
+        "7f6d78ed80e03fed02ac290240b129bd48bbc5ae"
+      ]
+    ],
     "AGENTS.md": [
       [
         "100644",
@@ -151,14 +158,14 @@
       ],
       [
         "100644",
-        "b96470ad3c4f98d7cc4c995fdfb53ed75853cd67"
+        "34eb056ea69d092de6013bc2ceb984e4ca876e94"
       ]
     ],
     "CLAUDE.md": [
       null,
       [
         "100644",
-        "5b903b1d13f9f634245fe0199b715215df53d6cc"
+        "9e44887270802c99cb91fd2edbaf8cbf9e97c972"
       ]
     ],
     "README.md": [
@@ -223,7 +230,7 @@
       null,
       [
         "100644",
-        "36058c71b5860ccde2f1617c6c15e648c98e3bb5"
+        "2e5a2a617d4f8308314ce3b38427232fb68f35f5"
       ]
     ],
     "src/test/groovy/net/fabricmc/loom/test/util/GradleProjectTestTrait.groovy": [
