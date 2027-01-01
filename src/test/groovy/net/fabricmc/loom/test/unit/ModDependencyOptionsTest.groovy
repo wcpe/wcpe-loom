@@ -26,6 +26,7 @@ package net.fabricmc.loom.test.unit
 
 import spock.lang.Specification
 
+import net.fabricmc.loom.configuration.mods.ArtifactMetadata.MixinRemapType
 import net.fabricmc.loom.configuration.mods.dependency.ModDependencyOptions
 import net.fabricmc.loom.test.util.GradleTestUtil
 import net.fabricmc.loom.util.CacheKey
@@ -46,5 +47,27 @@ class ModDependencyOptionsTest extends Specification {
 		then:
 		json == '{"__inlineRefmap__":false,"__mappings__":"testMappings"}'
 		cacheKey == "1b04231e"
+	}
+
+	def "依赖缓存区分平台、命名空间、工具版本和实际混入模式"() {
+		given:
+		def project = GradleTestUtil.mockProject()
+		def key = { context, bsms, mixin ->
+			CacheKey.create(project, ModDependencyOptions) {
+				it.mappings.set("same")
+				it.inlineRefmap.set(false)
+				it.configureRemapContext(context + [knownIndyBsms: groovy.json.JsonOutput.toJson(bsms)])
+			}.artifactKey(mixin)
+		}
+		def identity = [platform: "forge", sourceNamespace: "srg", kotlinVersion: "2"]
+		def original = key(identity, ["a", "b"], MixinRemapType.MIXIN)
+
+		expect:
+		original == key(identity.sort(), ["a", "b"], MixinRemapType.MIXIN)
+		original != key(identity + [platform: "neoforge"], ["a", "b"], MixinRemapType.MIXIN)
+		original != key(identity + [sourceNamespace: "named"], ["a", "b"], MixinRemapType.MIXIN)
+		original != key(identity + [kotlinVersion: "3"], ["a", "b"], MixinRemapType.MIXIN)
+		original != key(identity, ["a\nb"], MixinRemapType.MIXIN)
+		original != key(identity, ["a", "b"], MixinRemapType.STATIC)
 	}
 }

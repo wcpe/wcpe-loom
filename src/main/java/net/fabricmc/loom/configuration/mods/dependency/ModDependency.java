@@ -127,7 +127,7 @@ public abstract sealed class ModDependency permits SplitModDependency, SimpleMod
 	 * 产出坐标名（含 cache key）；L3 任务据此定位产出路径，故为 public（见架构 §5.1.1）.
 	 */
 	public String getName() {
-		return "%s-%s".formatted(name, options.getCacheKey());
+		return "%s-%s".formatted(name, options.artifactKey(metadata.mixinRemapType()));
 	}
 
 	/** 产出坐标组；同上. */

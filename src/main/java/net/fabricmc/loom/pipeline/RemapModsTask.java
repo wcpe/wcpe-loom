@@ -99,7 +99,7 @@ import net.fabricmc.tinyremapper.TinyRemapper;
  *
  * <h2>产出落位与共享路径的所有权</h2>
  * 产物按 Maven 仓库布局写入**构建根下的共享仓库**（{@code .gradle/loom-cache/remapped_mods}：同一构建的
- * 所有项目、同一台机器的所有工作树共用同一个目录），路径由坐标与 cache key 决定。因此「每个项目各注册一份
+ * 所有项目共用一个目录，跨工作树通过 Gradle 构建缓存复用），路径由坐标与 cache key 决定。因此「每个项目各注册一份
  * 生产者」在这里是不成立的：同一条路径上只能有一个生产者，否则两个任务会写同一个文件（Gradle 9.5 对这种
  * 重叠既不报错也不排序，后完成的覆盖先完成的），而只要有消费方按该路径取产物，
  * 隐式依赖校验就会以「uses this output of task ... without declaring an explicit or implicit dependency」
@@ -187,6 +187,13 @@ public abstract class RemapModsTask extends DefaultTask {
 	 */
 	@OutputFiles
 	public abstract ConfigurableFileCollection getOutputJars();
+
+	/**
+	 * 认领的相对路径与输出顺序必须参与构建缓存键.
+	 * 同一批输入在不同项目中可能只认领其中一部分，不能仅凭输出文件数量恢复。
+	 */
+	@Input
+	public abstract ListProperty<String> getOwnedArtifactPaths();
 
 	@TaskAction
 	public void remap() throws IOException {

@@ -24,9 +24,15 @@
 
 package net.fabricmc.loom.configuration.mods.dependency;
 
+import java.util.Map;
+import java.util.TreeMap;
+
 import org.gradle.api.provider.Property;
 
+import net.fabricmc.loom.LoomGradlePlugin;
+import net.fabricmc.loom.configuration.mods.ArtifactMetadata;
 import net.fabricmc.loom.util.CacheKey;
+import net.fabricmc.loom.util.Checksum;
 
 /**
  * Inputs used to process a mod dependency. The output jar is cached based on these properties.
@@ -35,4 +41,16 @@ public abstract class ModDependencyOptions extends CacheKey {
 	public abstract Property<String> getMappings();
 
 	public abstract Property<Boolean> getInlineRefmap();
+
+	/** 按字段名排序后的重映射参数，不依赖项目路径和对象标识. */
+	public abstract Property<String> getRemapContext();
+
+	public final void configureRemapContext(Map<String, String> identity) {
+		getRemapContext().set(LoomGradlePlugin.GSON.toJson(new TreeMap<>(identity)));
+	}
+
+	/** 同一批次中，每个依赖使用自己的实际混入模式. */
+	public final String artifactKey(ArtifactMetadata.MixinRemapType mixin) {
+		return Checksum.of(getJson() + ":" + mixin.name()).sha256().hex(16);
+	}
 }

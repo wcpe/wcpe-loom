@@ -86,8 +86,10 @@ import net.fabricmc.loom.util.AsyncCache;
 import net.fabricmc.loom.util.Checksum;
 import net.fabricmc.loom.util.Constants;
 import net.fabricmc.loom.util.ExceptionUtil;
+import net.fabricmc.loom.util.Lazy;
 import net.fabricmc.loom.util.ModPlatform;
 import net.fabricmc.loom.util.SourceRemapper;
+import net.fabricmc.loom.util.gradle.GradleUtils;
 import net.fabricmc.loom.util.gradle.LoomCacheService;
 import net.fabricmc.loom.util.gradle.SourceSetHelper;
 import net.fabricmc.loom.util.kotlin.KotlinClasspathService;
@@ -159,21 +161,13 @@ public class ModConfigurationRemapper {
 			}
 		}
 
-		final ModDependencyOptions modDependencyOptions = ModDependencyOptions.create(project, ModDependencyOptions.class, options -> {
-			options.getMappings().set(mappingsSuffix);
-			options.getInlineRefmap().set(extension.getMixin().getInlineDependencyRefmaps());
-		});
-
-		if (LOGGER.isInfoEnabled()) {
-			LOGGER.info("Mod dependency options: {}", modDependencyOptions.getJson());
-		}
-
 		// Round 1: Discovery
 		// Go through all the configs to find artifacts to remap and
 		// the installer data. The installer data has to be added before
 		// any mods are remapped since remapping needs the dependencies provided by that data.
 		final Map<Provider<? extends Configuration>, List<ModDependency>> dependenciesBySourceConfig = new HashMap<>();
 		AsyncCache<ArtifactMetadata> metaCache = getSharedMetaCache(project);
+		final Supplier<Provider<KotlinClasspathService.Options>> kotlin = Lazy.of(() -> KotlinClasspathService.createOptions(project));
 		configsToRemap.forEach((sourceConfig, remappedConfig) -> {
 			/*
 			sourceConfig - The source configuration where the intermediary named artifacts come from. i.e "modApi"
@@ -183,6 +177,18 @@ public class ModConfigurationRemapper {
 			List<ArtifactRef> artifactRefs = resolveArtifacts(project, sourceConfig);
 			Map<ArtifactRef, ArtifactMetadata> metadataMap = getMetadata(artifactRefs, metaCache, project, extension.getPlatform().get(), extension.getDefaultMixinRemapTypeEnum().get());
 			final List<ModDependency> modDependencies = new ArrayList<>();
+
+			if (artifactRefs.isEmpty()) {
+				dependenciesBySourceConfig.put(sourceConfig, modDependencies);
+				return;
+			}
+
+			final Set<String> bsms = new HashSet<>(extension.getKnownIndyBsms().get());
+			metadataMap.values().stream().filter(ArtifactMetadata::shouldRemap).forEach(meta -> bsms.addAll(meta.knownIdyBsms()));
+			final ModDependencyOptions modDependencyOptions = ModDependencyOptions.create(project, ModDependencyOptions.class, options -> {
+				options.getMappings().set(mappingsSuffix);
+				options.getInlineRefmap().set(extension.getMixin().getInlineDependencyRefmaps());
+			});
 
 			for (ArtifactRef artifact : artifactRefs) {
 				final ArtifactMetadata artifactMetadata = Objects.requireNonNull(metadataMap.get(artifact), "Failed to find metadata for artifact");
@@ -201,6 +207,13 @@ public class ModConfigurationRemapper {
 					// api or implementation to fix https://github.com/FabricMC/fabric-loom/issues/572.
 					artifact.applyToConfiguration(project, remappedConfig);
 					continue;
+				}
+
+				// 首次需要重映射时才读取 Kotlin 版本，避免在无 mod 的配置上创建服务。
+				if (!modDependencyOptions.getRemapContext().isPresent()) {
+					final Map<String, String> identity = remapIdentity(extension, extension.getProductionNamespaceEnum().get().toString(),
+							MappingsNamespace.NAMED.toString(), bsms, kotlinVersionOf(kotlin.get()));
+					modDependencyOptions.configureRemapContext(identity);
 				}
 
 				final ModDependency modDependency = ModDependencyFactory.create(artifact, artifactMetadata, remappedConfig, clientRemappedConfig, modDependencyOptions, project);
@@ -231,7 +244,7 @@ public class ModConfigurationRemapper {
 			// 该机同时有 8 个 Gradle daemon 并发、同一指标在 41s~28m51s 间飘，故那次对照无效。
 			// 需在安静机器或 CI 上做 A/B 才能定论。
 			final RemappedModArtifacts remappedArtifacts = registerRemapTask(
-					project, sourceConfig.get().getName(), modDependencies, extension.getMappingConfiguration());
+					project, sourceConfig.get().getName(), modDependencies, extension.getMappingConfiguration(), kotlin.get());
 
 			// Add all of the remapped mods onto the config
 			for (ModDependency info : modDependencies) {
@@ -267,10 +280,12 @@ public class ModConfigurationRemapper {
 			Project project,
 			String configName,
 			List<ModDependency> modDependencies,
-			MappingConfiguration mappingConfiguration) {
+			MappingConfiguration mappingConfiguration,
+			Provider<KotlinClasspathService.Options> kotlinOptions) {
 		final LoomGradleExtension extension = LoomGradleExtension.get(project);
 		final String sourceNamespace = extension.getProductionNamespaceEnum().get().toString();
 		final String targetNamespace = MappingsNamespace.NAMED.toString();
+		final Path root = extension.getFiles().getRemappedModCache().toPath().toAbsolutePath().normalize();
 
 		// classpath：其余 mod 的原始 jar 提供跨 mod 的类型上下文。
 		//
@@ -290,7 +305,6 @@ public class ModConfigurationRemapper {
 			knownIndyBsms.addAll(dep.getMetadata().knownIdyBsms());
 		}
 
-		final Provider<KotlinClasspathService.Options> kotlinOptions = KotlinClasspathService.createOptions(project);
 		final Map<String, String> identity = remapIdentity(extension, sourceNamespace, targetNamespace, knownIndyBsms, kotlinVersionOf(kotlinOptions));
 
 		// 产出路径与消费方同源：两处都按 LocalMavenHelper 算，任务写出的就是消费方要读的那条路径。
@@ -311,7 +325,9 @@ public class ModConfigurationRemapper {
 					task.setDescription("Remaps the mods of '%s' to %s".formatted(configName, targetNamespace));
 
 					// 只声明认领到的产物；声明集合同时就是写出集合（见 RemapModsTask.getOutputJars）
-					task.getOutputJars().from(ownedArtifacts.stream().map(Path::toFile).toList());
+					final List<Path> ordered = ownedArtifacts.stream().map(path -> path.toAbsolutePath().normalize()).sorted().toList();
+					task.getOutputJars().from(ordered.stream().map(Path::toFile).toList());
+					task.getOwnedArtifactPaths().set(ordered.stream().map(path -> root.relativize(path).toString().replace(File.separatorChar, '/')).toList());
 					// 源配置的 provider 必须在**配置期**取好：RemapConfigurationSettings 是 Gradle 装饰对象，
 					// 它的 getSourceConfiguration() 内部要走抽象方法 getProject()——在 provider 的 lambda 里回调它，
 					// 就构成「执行期访问 Project」，配置缓存会直接抛
@@ -356,17 +372,14 @@ public class ModConfigurationRemapper {
 					task.getMods().set(List.copyOf(specs));
 				}));
 
-		return new RemappedModArtifacts(project, extension.getFiles().getRemappedModCache().toPath(), producers);
+		return new RemappedModArtifacts(project, root, producers);
 	}
 
 	/**
 	 * {@return 本批 mod 重映射的输入指纹}（见 {@link RemapMinecraftTaskRegistry}）.
 	 *
-	 * <p>用来判定「两个项目请求同一条产物路径时，它们要的是不是同一个 jar」。产物路径里已经确定的量
-	 * **不重复**：坐标、映射标识与平台后缀都在 cache key 里（{@code ModDependencyOptions.getCacheKey()}），
-	 * 因此两条 MC 车道、两套映射必然算不出同一条路径，不会互相复用。这里列的只是路径**看不到**、
-	 * 却会改变产物字节的配置项：源/目标命名空间、平台、Forge 系的三个开关、扩展声明的 indy BSM 集合、
-	 * Kotlin 版本（影响 kotlin 元数据的重映射）。
+	 * <p>产物路径与构建内认领都使用这些影响重映射的配置，避免同坐标依赖跨平台复用。
+	 * 每个依赖自身的混入模式、映射标识和内联选项由 {@link ModDependencyOptions} 另外编码。
 	 *
 	 * <p>值一律是字符串，且全部取自枚举、布尔与字符串本身：**不含任何对象身份**——把配置对象
 	 * （{@code RemapConfigurationSettings}、{@code Configuration} 之类）当指纹是本仓库已经踩过的坑，
@@ -394,7 +407,7 @@ public class ModConfigurationRemapper {
 		identity.put("forgeLike", Boolean.toString(extension.isForgeLike()));
 		identity.put("neoForge", Boolean.toString(extension.isNeoForge()));
 		identity.put("runtimeMojang", Boolean.toString(extension.isForgeLike() && extension.getForgeProvider().usesMojangAtRuntime()));
-		identity.put("knownIndyBsms", knownIndyBsms.stream().sorted().collect(Collectors.joining("\n")));
+		identity.put("knownIndyBsms", LoomGradlePlugin.GSON.toJson(knownIndyBsms.stream().sorted().toList()));
 		identity.put("kotlinVersion", kotlinVersion);
 		return Map.copyOf(identity);
 	}
@@ -446,13 +459,19 @@ public class ModConfigurationRemapper {
 		return LoomCacheService.get(project).get().getAsyncCache(ARTIFACT_METADATA_CACHE);
 	}
 
+	private record MetadataKey(Path path, String version, ModPlatform platform, ArtifactMetadata.MixinRemapType mixin, boolean lenient) {
+	}
+
 	private static Map<ArtifactRef, ArtifactMetadata> getMetadata(List<ArtifactRef> artifacts, AsyncCache<ArtifactMetadata> cache, @Nullable Project project, ModPlatform platform, ArtifactMetadata.MixinRemapType defaultMixinRemapType) {
 		var futures = new HashMap<ArtifactRef, CompletableFuture<ArtifactMetadata>>();
+		final boolean lenient = project != null && GradleUtils.getBooleanProperty(project, Constants.Properties.IGNORE_DEPENDENCY_LOOM_VERSION_VALIDATION);
 
 		for (ArtifactRef artifact : artifacts) {
-			CompletableFuture<ArtifactMetadata> future = cache.get(artifact, () -> {
+			// 元数据取决于平台、默认混入模式和版本校验策略，与附带的源码包无关。
+			final MetadataKey key = new MetadataKey(artifact.path().toAbsolutePath().normalize(), artifact.version(), platform, defaultMixinRemapType, lenient);
+			CompletableFuture<ArtifactMetadata> future = cache.get(key, () -> {
 				try {
-					return ArtifactMetadata.create(project, artifact, LoomGradlePlugin.LOOM_VERSION, platform, defaultMixinRemapType);
+					return ArtifactMetadata.read(artifact, LoomGradlePlugin.LOOM_VERSION, platform, defaultMixinRemapType, lenient);
 				} catch (IOException e) {
 					throw ExceptionUtil.createDescriptiveWrapper(UncheckedIOException::new, "Failed to read metadata from " + artifact.path(), e);
 				}

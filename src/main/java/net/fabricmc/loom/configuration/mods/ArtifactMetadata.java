@@ -83,6 +83,11 @@ public record ArtifactMetadata(boolean isFabricMod, RemapRequirements remapRequi
 	}
 
 	public static ArtifactMetadata create(@Nullable Project project, ArtifactRef artifact, String currentLoomVersion, ModPlatform platform, MixinRemapType defaultMixinRemapType) throws IOException {
+		final boolean lenient = project != null && GradleUtils.getBooleanProperty(project, Constants.Properties.IGNORE_DEPENDENCY_LOOM_VERSION_VALIDATION);
+		return read(artifact, currentLoomVersion, platform, defaultMixinRemapType, lenient);
+	}
+
+	static ArtifactMetadata read(ArtifactRef artifact, String currentLoomVersion, ModPlatform platform, MixinRemapType defaultMixinRemapType, boolean lenient) throws IOException {
 		boolean isFabricMod;
 		RemapRequirements remapRequirements = RemapRequirements.DEFAULT;
 		InstallerData installerData = null;
@@ -129,7 +134,6 @@ public record ArtifactMetadata(boolean isFabricMod, RemapRequirements remapRequi
 				}
 
 				if (loomVersion != null && refmapRemapType == MixinRemapType.STATIC) {
-					final boolean lenient = project != null && GradleUtils.getBooleanProperty(project, Constants.Properties.IGNORE_DEPENDENCY_LOOM_VERSION_VALIDATION);
 					validateLoomVersion(loomVersion, currentLoomVersion, lenient);
 				}
 
