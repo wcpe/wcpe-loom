@@ -388,8 +388,8 @@ public abstract class GenerateForgePatchedSourcesTask extends AbstractLoomTask {
 			// 诊断开关：保留中间目录，便于定位 MCP 链在哪一步失败（默认关闭）。
 			// 除环境变量外也接受 -D 系统属性：Gradle daemon 会复用已有进程，命令行前置的环境变量
 			// 未必进入执行任务的 JVM，而 -D 由 Gradle 显式传递给 daemon，定位问题更可靠。
-			final boolean keepCache = Boolean.parseBoolean(System.getenv("ALLINCORE_DIAG_KEEP_MCP_CACHE"))
-					|| Boolean.parseBoolean(System.getProperty("allincore.diag.keepMcpCache"));
+			final boolean keepCache = Boolean.parseBoolean(System.getenv("LOOM_DIAG_KEEP_MCP_CACHE"))
+					|| Boolean.parseBoolean(System.getProperty("loom.diag.keepMcpCache"));
 
 			if (!keepCache) {
 				deleteDirectory(mcpCache);

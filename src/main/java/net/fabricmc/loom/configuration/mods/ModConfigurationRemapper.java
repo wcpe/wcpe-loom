@@ -242,10 +242,6 @@ public class ModConfigurationRemapper {
 			// 任务接管**整批**依赖，而非仅「缓存失效的那些」：任务拥有产出目录，未纳入本批的产出
 			// 不会被写出，消费方的文件依赖就会悬空。产物有效性改由 Gradle 的 up-to-date 与构建
 			// 缓存判定，isCacheInvalid / refreshDeps 这套手写判据随之退休（见架构 §5.1）。
-			//
-			// 性能影响**未测**：曾有一次 AllinCore 对照（2m01s→14m14s）看似回退，但随后发现
-			// 该机同时有 8 个 Gradle daemon 并发、同一指标在 41s~28m51s 间飘，故那次对照无效。
-			// 需在安静机器或 CI 上做 A/B 才能定论。
 			final RemappedModArtifacts remappedArtifacts = registerRemapTask(
 					project, sourceConfig.get().getName(), modDependencies, extension.getMappingConfiguration(), kotlin.get());
 
@@ -295,7 +291,7 @@ public class ModConfigurationRemapper {
 		// 关键：这里的配置解析必须**惰性**。旧路径由 toRemap 过滤保护——processMods 只在存在
 		// 缓存失效依赖时才被调用，暖构建时整段不执行。改成任务后若无条件在配置期解析
 		// getSourceConfiguration().get().getFiles()，每次配置都要把所有 remap 配置连同其
-		// *Copy 变体解析一遍（实测 MPMT 41s→4m37s、AllinCore 2m01s→14m14s）。
+		// *Copy 变体解析一遍。
 		// 用 provider 推迟到任务输入快照时刻：任务不执行（如 :help）就完全不解析。
 		final Set<File> inputsBeingRemapped = modDependencies.stream()
 				.map(dep -> dep.getInputFile().toFile())

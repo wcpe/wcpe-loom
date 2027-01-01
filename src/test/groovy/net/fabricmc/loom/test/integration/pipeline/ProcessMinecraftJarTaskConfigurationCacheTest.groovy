@@ -47,7 +47,7 @@ import static org.gradle.testkit.runner.TaskOutcome.UP_TO_DATE
  * 单元测试抓不到它：{@code @Internal} 属性照样要序列化，而「能不能序列化」只有在真实构建里才被问到。
  *
  * <h2>为什么用 {@code problems=fail}</h2>
- * 待测项目（AllinCore）开的是 {@code org.gradle.configuration-cache.problems=fail}，
+ * 测试夹具启用 {@code org.gradle.configuration-cache.problems=fail}，
  * 存储阶段出问题即构建失败。这里用同一个开关，让「有 CC 问题」这件事在测试里就是失败，
  * 而不是靠扫输出文本——文本断言会随 Gradle 版本漂移，而这个开关是 Gradle 的正式行为。
  *
