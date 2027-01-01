@@ -153,3 +153,4 @@
 0153-test-assets.patch
 0154-fix-forge-pre-patch.patch
 0155-mod-sources-recheck.patch
+0156-zip-stream-stored-entries.patch

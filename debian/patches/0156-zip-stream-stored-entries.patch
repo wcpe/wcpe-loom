@@ -1,0 +1,248 @@
+From: wcpe <wcpe@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 14:54:49 +0800
+Subject: =?utf-8?b?cmVmYWN0b3IoemlwKTog5rWB5byP5aSN5Yi25b2S5qGj5p2h55uu5bm2?=
+ =?utf-8?b?5L+d55WZ5Y6L57yp5pa55byP?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+复用中央目录中的大小和校验值，按条目关闭输入流并缓冲输出。补充混合压缩归档的内容与可复现性测试。
+
+Origin: vendor, wcpe-loom
+Forwarded: no
+Patch-Name: zip-stream-stored-entries
+---
+ .../net/fabricmc/loom/util/ZipReprocessorUtil.java | 62 +++++++++++-----------
+ .../fabricmc/loom/test/unit/ZipUtilsTest.groovy    | 44 +++++++++++++++
+ 2 files changed, 74 insertions(+), 32 deletions(-)
+
+diff --git a/src/main/java/net/fabricmc/loom/util/ZipReprocessorUtil.java b/src/main/java/net/fabricmc/loom/util/ZipReprocessorUtil.java
+index 6e342e6..5a89184 100644
+--- a/src/main/java/net/fabricmc/loom/util/ZipReprocessorUtil.java
++++ b/src/main/java/net/fabricmc/loom/util/ZipReprocessorUtil.java
+@@ -24,6 +24,7 @@
+ 
+ package net.fabricmc.loom.util;
+ 
++import java.io.BufferedOutputStream;
+ import java.io.ByteArrayInputStream;
+ import java.io.IOException;
+ import java.io.InputStream;
+@@ -33,7 +34,6 @@ import java.util.Calendar;
+ import java.util.Comparator;
+ import java.util.GregorianCalendar;
+ import java.util.Map;
+-import java.util.zip.CRC32;
+ import java.util.zip.ZipEntry;
+ import java.util.zip.ZipFile;
+ import java.util.zip.ZipOutputStream;
+@@ -47,6 +47,8 @@ public class ZipReprocessorUtil {
+ 	private ZipReprocessorUtil() { }
+ 
+ 	private static final String META_INF = "META-INF/";
++	// ZIP 表头由许多很小的写操作组成。一个归档只用一个写缓冲，不改变条目内容或压缩级别。
++	private static final int ZIP_WRITE_BUFFER = 64 * 1024;
+ 
+ 	// See https://docs.oracle.com/en/java/javase/20/docs/specs/jar/jar.html#signed-jar-file
+ 	public static boolean isSpecialFile(String zipEntryName) {
+@@ -108,7 +110,7 @@ public class ZipReprocessorUtil {
+ 		final Path tempFile = file.resolveSibling(file.getFileName() + ".tmp");
+ 
+ 		try (var zipFile = new ZipFile(file.toFile());
+-				var fileOutputStream = Files.newOutputStream(tempFile)) {
++				var fileOutputStream = new BufferedOutputStream(Files.newOutputStream(tempFile), ZIP_WRITE_BUFFER)) {
+ 			final ZipEntry[] entries;
+ 
+ 			if (reproducibleFileOrder) {
+@@ -128,11 +130,7 @@ public class ZipReprocessorUtil {
+ 					setConstantFileTime(newEntry);
+ 					newEntry.setMethod(stored ? ZipEntry.STORED : ZipEntry.DEFLATED);
+ 
+-					if (stored) {
+-						copyUncompressedZipEntry(zipOutputStream, newEntry, zipFile.getInputStream(entry));
+-					} else {
+-						copyZipEntry(zipOutputStream, newEntry, zipFile.getInputStream(entry));
+-					}
++					copyArchiveEntry(zipFile, entry, zipOutputStream, newEntry);
+ 				}
+ 			}
+ 		}
+@@ -144,7 +142,7 @@ public class ZipReprocessorUtil {
+ 		final Path tempFile = file.resolveSibling(file.getFileName() + ".tmp");
+ 
+ 		try (var zipFile = new ZipFile(file.toFile());
+-				var fileOutputStream = Files.newOutputStream(tempFile)) {
++				var fileOutputStream = new BufferedOutputStream(Files.newOutputStream(tempFile), ZIP_WRITE_BUFFER)) {
+ 			ZipEntry[] entries;
+ 
+ 			if (reproducibleFileOrder) {
+@@ -169,11 +167,7 @@ public class ZipReprocessorUtil {
+ 
+ 					newEntry.setMethod(zipEntryCompressionMethod(zipEntryCompression));
+ 
+-					if (zipEntryCompression == ZipEntryCompression.STORED) {
+-						copyUncompressedZipEntry(zipOutputStream, newEntry, zipFile.getInputStream(entry));
+-					} else {
+-						copyZipEntry(zipOutputStream, newEntry, zipFile.getInputStream(entry));
+-					}
++					copyArchiveEntry(zipFile, entry, zipOutputStream, newEntry);
+ 				}
+ 			}
+ 		}
+@@ -193,7 +187,7 @@ public class ZipReprocessorUtil {
+ 		final Path tempFile = file.resolveSibling(file.getFileName() + ".tmp");
+ 
+ 		try (var zipFile = new ZipFile(file.toFile());
+-				var fileOutputStream = Files.newOutputStream(tempFile)) {
++				var fileOutputStream = new BufferedOutputStream(Files.newOutputStream(tempFile), ZIP_WRITE_BUFFER)) {
+ 			ZipEntry[] entries = zipFile.stream().toArray(ZipEntry[]::new);
+ 			boolean found = false;
+ 
+@@ -201,12 +195,17 @@ public class ZipReprocessorUtil {
+ 				for (ZipEntry entry : entries) {
+ 					if (entry.getName().equals(path)) {
+ 						found = true;
+-						byte[] transformed = transformer.apply(zipFile.getInputStream(entry).readAllBytes());
++						final byte[] transformed;
++
++						try (InputStream input = zipFile.getInputStream(entry)) {
++							transformed = transformer.apply(input.readAllBytes());
++						}
++
+ 						var newEntry = new ZipEntry(path);
+ 						setConstantFileTime(newEntry);
+ 						copyZipEntry(zipOutputStream, newEntry, new ByteArrayInputStream(transformed));
+ 					} else {
+-						copyZipEntry(zipOutputStream, entry, zipFile.getInputStream(entry));
++						copyArchiveEntry(zipFile, entry, zipOutputStream, entry);
+ 					}
+ 				}
+ 			}
+@@ -238,7 +237,7 @@ public class ZipReprocessorUtil {
+ 		final Path tempFile = file.resolveSibling(file.getFileName() + ".tmp");
+ 
+ 		try (var zipFile = new ZipFile(file.toFile());
+-				var fileOutputStream = Files.newOutputStream(tempFile)) {
++				var fileOutputStream = new BufferedOutputStream(Files.newOutputStream(tempFile), ZIP_WRITE_BUFFER)) {
+ 			ZipEntry[] entries = zipFile.stream().toArray(ZipEntry[]::new);
+ 
+ 			try (var zipOutputStream = new ZipOutputStream(fileOutputStream)) {
+@@ -248,7 +247,7 @@ public class ZipReprocessorUtil {
+ 						throw new IllegalArgumentException("Zip file (%s) already contains entry (%s)".formatted(file.getFileName().toString(), path));
+ 					}
+ 
+-					copyZipEntry(zipOutputStream, entry, zipFile.getInputStream(entry));
++					copyArchiveEntry(zipFile, entry, zipOutputStream, entry);
+ 				}
+ 
+ 				// Append the new entry
+@@ -275,7 +274,7 @@ public class ZipReprocessorUtil {
+ 		final Path tempFile = file.resolveSibling(file.getFileName() + ".tmp");
+ 
+ 		try (var zipFile = new ZipFile(file.toFile());
+-				var fileOutputStream = Files.newOutputStream(tempFile)) {
++				var fileOutputStream = new BufferedOutputStream(Files.newOutputStream(tempFile), ZIP_WRITE_BUFFER)) {
+ 			ZipEntry[] entries = zipFile.stream().toArray(ZipEntry[]::new);
+ 
+ 			try (var zipOutputStream = new ZipOutputStream(fileOutputStream)) {
+@@ -284,7 +283,7 @@ public class ZipReprocessorUtil {
+ 						throw new IllegalArgumentException("Zip file (%s) already contains entry (%s)".formatted(file.getFileName().toString(), entry.getName()));
+ 					}
+ 
+-					copyZipEntry(zipOutputStream, entry, zipFile.getInputStream(entry));
++					copyArchiveEntry(zipFile, entry, zipOutputStream, entry);
+ 				}
+ 
+ 				for (Map.Entry<String, Path> path : paths.entrySet()) {
+@@ -308,19 +307,18 @@ public class ZipReprocessorUtil {
+ 		zipOutputStream.closeEntry();
+ 	}
+ 
+-	private static void copyUncompressedZipEntry(ZipOutputStream zipOutputStream, ZipEntry entry, InputStream inputStream) throws IOException {
+-		// We need to read the entire input stream to calculate the CRC32 checksum and the size of the entry.
+-		final byte[] data = inputStream.readAllBytes();
+-
+-		var crc = new CRC32();
+-		crc.update(data);
+-		entry.setCrc(crc.getValue());
+-		entry.setSize(data.length);
+-		entry.setCompressedSize(data.length);
++	private static void copyArchiveEntry(ZipFile source, ZipEntry original, ZipOutputStream output, ZipEntry target) throws IOException {
++		// 未改写条目的大小与 CRC 已在中央目录中，STORED 写出时仍由 closeEntry 验证。
++		// 每条读完立即归还解压器，不能等整个 Minecraft 归档关闭才回收。
++		try (InputStream input = source.getInputStream(original)) {
++			if (target.getMethod() == ZipEntry.STORED) {
++				target.setCrc(original.getCrc());
++				target.setSize(original.getSize());
++				target.setCompressedSize(original.getSize());
++			}
+ 
+-		zipOutputStream.putNextEntry(entry);
+-		zipOutputStream.write(data, 0, data.length);
+-		zipOutputStream.closeEntry();
++			copyZipEntry(output, target, input);
++		}
+ 	}
+ 
+ 	private static void setConstantFileTime(ZipEntry entry) {
+diff --git a/src/test/groovy/net/fabricmc/loom/test/unit/ZipUtilsTest.groovy b/src/test/groovy/net/fabricmc/loom/test/unit/ZipUtilsTest.groovy
+index c602a2e..31ef7f8 100644
+--- a/src/test/groovy/net/fabricmc/loom/test/unit/ZipUtilsTest.groovy
++++ b/src/test/groovy/net/fabricmc/loom/test/unit/ZipUtilsTest.groovy
+@@ -27,7 +27,9 @@ package net.fabricmc.loom.test.unit
+ import java.nio.charset.StandardCharsets
+ import java.nio.file.Files
+ import java.time.ZoneId
++import java.util.zip.CRC32
+ import java.util.zip.ZipEntry
++import java.util.zip.ZipFile
+ import java.util.zip.ZipOutputStream
+ 
+ import com.google.gson.JsonObject
+@@ -331,4 +333,46 @@ class ZipUtilsTest extends Specification {
+ 		then:
+ 		thrown(RuntimeException)
+ 	}
++
++	def "规范化混合归档保留原压缩方式、内容和稳定字节"() {
++		given:
++		def file = Files.createTempFile("mixed", ".jar")
++		def data = "example".getBytes(StandardCharsets.UTF_8)
++		def crc = new CRC32()
++		crc.update(data)
++		new ZipOutputStream(Files.newOutputStream(file)).withCloseable { out ->
++			def stored = new ZipEntry("z.txt")
++			stored.method = ZipEntry.STORED
++			stored.size = data.length
++			stored.crc = crc.value
++			out.putNextEntry(stored)
++			out.write(data)
++			out.closeEntry()
++			out.putNextEntry(new ZipEntry("a.txt"))
++			out.write(data)
++			out.closeEntry()
++		}
++
++		when:
++		ZipReprocessorUtil.reprocessZipPreservingCompression(file, true)
++		def first = Files.readAllBytes(file)
++		ZipReprocessorUtil.reprocessZipPreservingCompression(file, true)
++		def methods = new ZipFile(file.toFile()).withCloseable {
++			it.entries().collect { entry ->
++				entry.method
++			}
++		}
++
++		then:
++		Files.readAllBytes(file) == first
++		methods == [
++			ZipEntry.DEFLATED,
++			ZipEntry.STORED
++		]
++		ZipUtils.unpack(file, "z.txt") == data
++		ZipUtils.unpack(file, "a.txt") == data
++
++		cleanup:
++		Files.deleteIfExists(file)
++	}
+ }
