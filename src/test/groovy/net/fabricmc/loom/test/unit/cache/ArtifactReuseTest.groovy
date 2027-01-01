@@ -57,6 +57,32 @@ class ArtifactReuseTest extends Specification {
 	@TempDir
 	Path tempDir
 
+	def "产出规则能区分不同字段和参数边界，且不暴露路径"() {
+		expect:
+		ArtifactReuse.semanticRecipe("forge/v1", true, "a|b", null) == ArtifactReuse.semanticRecipe("forge/v1", true, "a|b", null)
+		ArtifactReuse.semanticRecipe("forge/v1", "ab", "c") != ArtifactReuse.semanticRecipe("forge/v1", "a", "bc")
+		ArtifactReuse.semanticRecipe("forge/v1", true, null) != ArtifactReuse.semanticRecipe("forge/v1", true, "")
+		ArtifactReuse.semanticRecipe("forge/v1", true) != ArtifactReuse.semanticRecipe("forge/v1", "true")
+		ArtifactReuse.semanticRecipe("forge/v1", ["a, b"]) != ArtifactReuse.semanticRecipe("forge/v1", ["a", "b"])
+		ArtifactReuse.semanticRecipe("forge/v1", ["a", "b"]) != ArtifactReuse.semanticRecipe("forge/v1", ["b", "a"])
+		!ArtifactReuse.semanticRecipe("forge/v1", tempDir.toString()).contains(tempDir.toString())
+	}
+
+	def "生产期间输入变化时不得把旧产物登记到新输入名下"() {
+		given:
+		def input = jar("client.jar", ["A.class": "before"])
+		def output = jar("merged.jar", ["A.class": "before"])
+
+		when:
+		ArtifactReuse.produceAndRecord(output, RECIPE, [output], [input]) {
+			Files.writeString(input, "after")
+		}
+
+		then:
+		thrown(IOException)
+		!ArtifactReuse.isReusable(output, RECIPE, [output], [input])
+	}
+
 	def "产物与输入都没变时判为可复用"() {
 		given: "一次真实的产出：输入 jar、产物 jar，以及记在产物上的指纹"
 		def client = jar("client.jar", ["net/minecraft/A.class": "client-a"])

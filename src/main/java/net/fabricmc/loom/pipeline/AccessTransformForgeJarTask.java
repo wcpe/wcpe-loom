@@ -40,7 +40,6 @@ import dev.architectury.loom.forge.AccessTransformerRuleTranslator;
 import dev.architectury.loom.forge.JarClassHierarchy;
 import dev.architectury.loom.forge.config.UserdevConfig;
 import dev.architectury.loom.util.TempFiles;
-import org.gradle.api.DefaultTask;
 import org.gradle.api.file.ConfigurableFileCollection;
 import org.gradle.api.file.RegularFileProperty;
 import org.gradle.api.model.ObjectFactory;
@@ -52,12 +51,13 @@ import org.gradle.api.tasks.Input;
 import org.gradle.api.tasks.InputFile;
 import org.gradle.api.tasks.Internal;
 import org.gradle.api.tasks.Optional;
-import org.gradle.api.tasks.OutputFile;
 import org.gradle.api.tasks.PathSensitive;
 import org.gradle.api.tasks.PathSensitivity;
 import org.gradle.api.tasks.TaskAction;
 import org.jspecify.annotations.Nullable;
 
+import net.fabricmc.loom.util.ZipReprocessorUtil;
+import net.fabricmc.loom.util.cache.ArtifactReuse;
 import net.fabricmc.loom.util.cache.AtomicFiles;
 import net.fabricmc.loom.util.service.ScopedServiceFactory;
 import net.fabricmc.mappingio.MappingReader;
@@ -86,7 +86,7 @@ import net.fabricmc.mappingio.tree.MemoryMappingTree;
  * 与配置期路径不会分叉。
  */
 @CacheableTask
-public abstract class AccessTransformForgeJarTask extends DefaultTask {
+public abstract class AccessTransformForgeJarTask extends ForgePatchedJarTask {
 	/** 任务名：消费侧（本仓库的测试与诊断）按它引用产出任务. */
 	public static final String NAME = "accessTransformForgeJar";
 
@@ -136,10 +136,6 @@ public abstract class AccessTransformForgeJarTask extends DefaultTask {
 	/** 同 {@link #getAtVerboseStdout()}：只影响日志透传，不影响产物. */
 	@Internal
 	public abstract Property<Boolean> getAtVerboseStderr();
-
-	/** 产物：AT 之后的 jar（与配置期同一条路径）. */
-	@OutputFile
-	public abstract RegularFileProperty getOutputJar();
 
 	/**
 	 * 输入：映射文件，用于把 AT 规则翻译到目标 jar 的命名空间.
@@ -197,9 +193,21 @@ public abstract class AccessTransformForgeJarTask extends DefaultTask {
 
 	@TaskAction
 	public void generate() throws Exception {
-		final Path input = getPatchedIntermediateJar().get().getAsFile().toPath();
-		final Path output = getOutputJar().get().getAsFile().toPath();
+		final Path input = path(getPatchedIntermediateJar());
+		final Path output = path(getOutputJar());
+		final String recipe = ArtifactReuse.semanticRecipe("forge-at-patched/v2", getLockKey().get(),
+				getAtMainClass().get(), getAtJavaExecutable().getOrNull(), getAtDirectory().getOrNull(), getAtPaths().get(),
+				getAtSourceNamespace().getOrNull(), getAtTargetNamespace().getOrNull(), getPatchVersion().getOrNull(),
+				getMappings().isPresent(), getMergeForgeJar().isPresent());
+		final List<Path> inputs = new ArrayList<>(List.of(input, path(getForgeUserdevJar())));
+		addOptional(inputs, getMappings());
+		addOptional(inputs, getMergeForgeJar());
+		getAtClasspath().getFiles().stream().map(File::toPath).forEach(inputs::add);
 
+		reuseOrProduce(recipe, inputs, List.of(output), () -> transform(input, output));
+	}
+
+	private void transform(Path input, Path output) throws Exception {
 		try (var tempFiles = new TempFiles(); var serviceFactory = new ScopedServiceFactory()) {
 			List<String> atFiles = AccessTransformerService.extractLoaderAts(
 					getForgeUserdevJar().get().getAsFile().toPath(), atLocation(), tempFiles);
@@ -231,6 +239,9 @@ public abstract class AccessTransformForgeJarTask extends DefaultTask {
 						throw new UncheckedIOException(e);
 					}
 				}
+
+				// AT 与可选的旧版合包均完成后再规范化，避免改变已发布的共享文件。
+				ZipReprocessorUtil.reprocessZipPreservingCompression(tmp, true);
 			});
 		}
 	}

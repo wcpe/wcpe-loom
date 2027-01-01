@@ -24,11 +24,13 @@
 
 package net.fabricmc.loom.pipeline;
 
+import java.io.File;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 import dev.architectury.loom.forge.minecraft.MinecraftPatchedProvider;
 import dev.architectury.loom.forge.tool.ForgeExternalToolService;
-import org.gradle.api.DefaultTask;
 import org.gradle.api.file.RegularFileProperty;
 import org.gradle.api.provider.Property;
 import org.gradle.api.tasks.CacheableTask;
@@ -36,10 +38,11 @@ import org.gradle.api.tasks.Input;
 import org.gradle.api.tasks.InputFile;
 import org.gradle.api.tasks.Nested;
 import org.gradle.api.tasks.Optional;
-import org.gradle.api.tasks.OutputFile;
 import org.gradle.api.tasks.PathSensitive;
 import org.gradle.api.tasks.PathSensitivity;
 import org.gradle.api.tasks.TaskAction;
+
+import net.fabricmc.loom.util.cache.ArtifactReuse;
 
 /**
  * L3 流水线：生产 Forge 打补丁后的中间 Minecraft jar（{@code minecraft-<type>-<ns>-patched.jar}）.
@@ -63,7 +66,7 @@ import org.gradle.api.tasks.TaskAction;
  * </ul>
  */
 @CacheableTask
-public abstract class GenerateForgePatchedIntermediateJarTask extends DefaultTask {
+public abstract class GenerateForgePatchedIntermediateJarTask extends ForgePatchedJarTask {
 	/** 任务名：消费侧（本仓库的测试与诊断）按它引用产出任务. */
 	public static final String NAME = "generateForgePatchedIntermediateJar";
 
@@ -98,22 +101,23 @@ public abstract class GenerateForgePatchedIntermediateJarTask extends DefaultTas
 	@Input
 	public abstract Property<Boolean> getFixParameterAnnotations();
 
-	/** 产物：打补丁后的中间 jar（与配置期同一条路径）. */
-	@OutputFile
-	public abstract RegularFileProperty getOutputJar();
-
 	@TaskAction
 	public void generate() throws Exception {
-		final Path output = getOutputJar().get().getAsFile().toPath();
-		// 原子发布：产物位于跨 daemon 共享的 forge 缓存目录，配置期路径同样是「临时文件 + 原子落位」
-		MinecraftPatchedProvider.publishAtomically(output, tmp -> MinecraftPatchedProvider.producePatchedIntermediateForTask(
-				getPrePatchJar().get().getAsFile().toPath(),
-				tmp,
-				getPatches().get().getAsFile().toPath(),
-				getBinpatcherTool().get(),
-				getRuntimeInstaller().isPresent() ? getRuntimeInstaller().get().getAsFile().toPath() : null,
-				getFixParameterAnnotations().get(),
-				getLogger()::lifecycle,
-				getLogger()::info));
+		final Path output = path(getOutputJar());
+		final Path prePatch = path(getPrePatchJar());
+		final Path patches = path(getPatches());
+		final Path installer = getRuntimeInstaller().isPresent() ? path(getRuntimeInstaller()) : null;
+		final var tool = getBinpatcherTool().get();
+		final var base = tool.getToolServiceOptions().get().getBaseSettings().get();
+		final String recipe = ArtifactReuse.semanticRecipe("forge-patched-intermediate/v3", getLockKey().get(),
+				getFixParameterAnnotations().get(), installer != null, tool.getMainClass().get(), tool.getArgsTemplate().get(),
+				base.getExecutable().getOrNull(), base.getJvmArgs().get(), base.getProgramArgs().get());
+		final List<Path> inputs = new ArrayList<>(List.of(prePatch, patches));
+		addOptional(inputs, getRuntimeInstaller());
+		tool.getClasspath().getFiles().stream().map(File::toPath).forEach(inputs::add);
+
+		reuseOrProduce(recipe, inputs, List.of(output), () ->
+				MinecraftPatchedProvider.publishAtomically(output, tmp -> MinecraftPatchedProvider.producePatchedIntermediateForTask(
+						prePatch, tmp, patches, tool, installer, getFixParameterAnnotations().get(), getLogger()::lifecycle, getLogger()::info)));
 	}
 }

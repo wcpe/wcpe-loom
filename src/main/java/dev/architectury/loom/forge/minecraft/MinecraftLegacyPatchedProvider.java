@@ -463,6 +463,7 @@ public class MinecraftLegacyPatchedProvider extends MinecraftPatchedProvider {
 			task.getAtJavaExecutable().set(atTool.javaExecutable());
 			task.getAtVerboseStdout().set(atTool.verboseStdout());
 			task.getAtVerboseStderr().set(atTool.verboseStderr());
+			configurePatchedTask(task);
 
 			// legacy 专用：合入 forge.jar 并写就绪标记（该 jar 不再经下游 remap 任务）
 			task.getMergeForgeJar().set(forgeJar.toFile());

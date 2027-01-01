@@ -110,6 +110,7 @@ import net.fabricmc.loom.configuration.providers.mappings.TinyMappingsService;
 import net.fabricmc.loom.configuration.providers.minecraft.MinecraftJarConfiguration;
 import net.fabricmc.loom.configuration.providers.minecraft.MinecraftProvider;
 import net.fabricmc.loom.pipeline.AccessTransformForgeJarTask;
+import net.fabricmc.loom.pipeline.ForgePatchedJarTask;
 import net.fabricmc.loom.pipeline.GenerateForgeMavenizerJarTask;
 import net.fabricmc.loom.pipeline.GenerateForgePatchedIntermediateJarTask;
 import net.fabricmc.loom.pipeline.GenerateForgePatchedJarTask;
@@ -122,6 +123,7 @@ import net.fabricmc.loom.util.Constants;
 import net.fabricmc.loom.util.FileSystemUtil;
 import net.fabricmc.loom.util.LoomVersions;
 import net.fabricmc.loom.util.TinyRemapperHelper;
+import net.fabricmc.loom.util.ZipReprocessorUtil;
 import net.fabricmc.loom.util.ZipUtils;
 import net.fabricmc.loom.util.cache.AtomicFiles;
 import net.fabricmc.loom.util.cache.CacheEntryLock;
@@ -516,6 +518,13 @@ public class MinecraftPatchedProvider {
 		}));
 	}
 
+	/** 保证各阶段及旧版 Forge 与配置期生产使用同一把锁和刷新开关. */
+	protected final void configurePatchedTask(ForgePatchedJarTask task) {
+		task.getLockRoot().set(ForgeProvider.getForgeCache(project).resolve(Constants.Cache.LOCKS_DIR).toAbsolutePath().toString());
+		task.getLockKey().set(patchedLockKey());
+		task.getRefreshDeps().set(getExtension().refreshDeps());
+	}
+
 	private void registerPatchedChainTasks() {
 		final var extension = getExtension();
 		final Path prePatchJar = minecraftIntermediateJar.toAbsolutePath().normalize();
@@ -560,6 +569,7 @@ public class MinecraftPatchedProvider {
 					}
 
 					task.getFixParameterAnnotations().set(extension.isForgeLikeAndNotOfficial() && !extension.isUnobfuscatedForge());
+					configurePatchedTask(task);
 					dependsOnProducer(task, prePatchProducer);
 				}));
 
@@ -582,6 +592,7 @@ public class MinecraftPatchedProvider {
 			task.getAtJavaExecutable().set(atTool.javaExecutable());
 			task.getAtVerboseStdout().set(atTool.verboseStdout());
 			task.getAtVerboseStderr().set(atTool.verboseStderr());
+			configurePatchedTask(task);
 
 			// AT 文件的位置声明与配置期读的 UserdevConfig.ats 同源；文件本身在执行期抽到临时目录
 			extension.getForgeUserdevProvider().getConfig().ats().visit(directory -> {
@@ -975,8 +986,6 @@ public class MinecraftPatchedProvider {
 		final String coreModNamespace = extension.getProductionNamespace().get();
 		final String distAttribute = type.getNeoForgeDistsAttribute();
 		final File serverJar = needsServerJarForDistManifest(extension) ? getServerJarForDistManifest() : null;
-		final Path lockRoot = ForgeProvider.getForgeCache(project).resolve(Constants.Cache.LOCKS_DIR);
-		final String lockKey = patchedLockKey();
 
 		final Producer producer = RemapMinecraftTaskRegistry.claim(project, patchedJar, Map.of(
 				"stage", "forge-patched-jar",
@@ -1012,9 +1021,7 @@ public class MinecraftPatchedProvider {
 			task.getRemapNamespace().set(remapNamespace);
 			task.getCoreModNamespace().set(coreModNamespace);
 			task.getDistAttribute().set(distAttribute);
-			task.getRefreshDeps().set(extension.refreshDeps());
-			task.getLockKey().set(lockKey);
-			task.getLockRoot().set(lockRoot.toAbsolutePath().toString());
+			configurePatchedTask(task);
 			task.getOutputJar().set(patchedJar.toFile());
 
 			if (clientExtra != null) {
@@ -1174,7 +1181,7 @@ public class MinecraftPatchedProvider {
 	 * 同一次重映射、同一批输入，不存在「两套实现各自近似」的分叉。
 	 *
 	 * <p>本方法不做任何「是否需要生产」的判定，也不落位：判定由调用方负责（配置期看 {@code dirty}，
-	 * 任务侧看 {@code needsFinalJarWork}），落位一律由 {@code AtomicFiles} 的原子发布完成。
+	 * 任务侧在锁内核对全部输入和产物指纹），落位一律由 {@code AtomicFiles} 的原子发布完成。
 	 *
 	 * <p>静态：任务对象要能被配置缓存序列化，因此生产不能经由 provider 实例（见 {@link ProductionOptions}）。
 	 *
@@ -1191,10 +1198,14 @@ public class MinecraftPatchedProvider {
 			} else {
 				remapPatchedJar(options, patchedJarOutput, lifecycle);
 			}
+
+			// 在发布前固定重映射线程的输出顺序和 ZIP 时间戳，避免相同内容让下游重新编译。
+			ZipReprocessorUtil.reprocessZipPreservingCompression(patchedJarOutput, true);
 		}
 
 		if (clientExtraOutput != null) {
 			fillClientExtraJar(options, clientExtraOutput);
+			ZipReprocessorUtil.reprocessZipPreservingCompression(clientExtraOutput, true);
 		}
 	}
 
@@ -1216,64 +1227,16 @@ public class MinecraftPatchedProvider {
 	}
 
 	/**
-	 * 执行期任务的生产入口：按需把最终 patched jar 与 client-extra 原子落位到任务声明的输出路径.
+	 * 在调用方持有补丁锁且确认指纹失效后发布最终产物.
 	 *
-	 * <p>「是否需要生产」的判据与配置期路径同源（见 {@code needsFinalJarWork}），
-	 * 齐备时不写任何文件：于是任务路径与配置期路径在同一份共享缓存上「写了哪些文件」完全一致。
-	 * 执行时机与跨进程并发保护分别由任务图与这里取的文件锁承担。
-	 *
-	 * @param options 生产输入与平台开关（任务从自己声明的输入构造）
-	 * @param patchedJarOutput 最终 patched jar 的落位路径（与配置期同一条路径）
-	 * @param clientExtraOutput client-extra 的落位路径；本配置不产出它时为 {@code null}
-	 * @param lockRoot 跨进程锁所在目录（与配置期 {@code withPatchedLock} 同一个目录）
-	 * @param lockKey 跨进程锁的 key（与配置期同一个 key）
-	 * @param refreshDeps 是否显式要求刷新（对应 {@code --refresh-dependencies}）
-	 * @param lifecycle lifecycle 日志出口
+	 * <p>映射和工具输入可以在补丁版本不变的情况下发生变化，这里不能再凭旧清单跳过生产。
 	 */
 	public static void produceFinalJarsForTask(ProductionOptions options, Path patchedJarOutput, @Nullable Path clientExtraOutput,
-			Path lockRoot, String lockKey, boolean refreshDeps, Consumer<String> lifecycle) throws Exception {
-		if (!needsFinalJarWork(patchedJarOutput, clientExtraOutput, refreshDeps, lifecycle)) {
-			return;
-		}
+			Consumer<String> lifecycle) throws Exception {
+		publishAtomically(patchedJarOutput, output -> runProduction(options, output, null, lifecycle));
 
-		withLock(lockRoot, lockKey, () -> {
-			// 锁内二次确认：等锁期间其它进程可能已完成生产
-			if (!needsFinalJarWork(patchedJarOutput, clientExtraOutput, refreshDeps, lifecycle)) {
-				return null;
-			}
-
-			publishAtomically(patchedJarOutput, output -> runProduction(options, output, null, lifecycle));
-
-			if (clientExtraOutput != null) {
-				publishAtomically(clientExtraOutput, output -> runProduction(options, null, output, lifecycle));
-			}
-
-			return null;
-		});
-	}
-
-	/**
-	 * {@return 最终 patched jar（与 client-extra）是否需要重建}.
-	 *
-	 * <p>判据取自配置期 {@link #needsWork()} 中与最终产物相关的那些：显式刷新、产物不可复用
-	 * （存在且能作为 jar 打开、至少含一个条目）、或补丁版本标记过期。
-	 *
-	 * <p>静态：任务侧要用它做锁内二次确认，而任务不持有 provider（见 {@link ProductionOptions}）。
-	 *
-	 * @param refreshDeps 是否显式要求刷新
-	 * @param lifecycle lifecycle 日志出口
-	 */
-	private static boolean needsFinalJarWork(Path patchedJar, @Nullable Path clientExtra, boolean refreshDeps,
-			@Nullable Consumer<String> lifecycle) {
-		if (refreshDeps || !isReusableJar(patchedJar)
-				|| (clientExtra != null && !isReusableJar(clientExtra))) {
-			return true;
-		}
-
-		try {
-			return !isPatchedJarUpToDate(patchedJar, lifecycle);
-		} catch (IOException e) {
-			return true;
+		if (clientExtraOutput != null) {
+			publishAtomically(clientExtraOutput, output -> runProduction(options, null, output, lifecycle));
 		}
 	}
 
@@ -2633,6 +2596,8 @@ public class MinecraftPatchedProvider {
 			}
 		}
 
+		// 补丁器会写入构建时间和不稳定的条目顺序。相同的类必须为下游 AT 提供稳定的输入。
+		ZipReprocessorUtil.reprocessZipPreservingCompression(output, true);
 		lifecycle.accept(":patched jars in " + stopwatch.stop());
 	}
 

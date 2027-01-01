@@ -25,15 +25,15 @@
 package net.fabricmc.loom.pipeline;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 import dev.architectury.loom.forge.minecraft.MinecraftPatchedProvider;
-import org.gradle.api.DefaultTask;
 import org.gradle.api.file.RegularFileProperty;
 import org.gradle.api.provider.Property;
 import org.gradle.api.tasks.CacheableTask;
 import org.gradle.api.tasks.Input;
 import org.gradle.api.tasks.InputFile;
-import org.gradle.api.tasks.Internal;
 import org.gradle.api.tasks.Nested;
 import org.gradle.api.tasks.Optional;
 import org.gradle.api.tasks.OutputFile;
@@ -43,6 +43,7 @@ import org.gradle.api.tasks.TaskAction;
 import org.jspecify.annotations.Nullable;
 
 import net.fabricmc.loom.configuration.providers.mappings.TinyMappingsService;
+import net.fabricmc.loom.util.cache.ArtifactReuse;
 import net.fabricmc.loom.util.service.ScopedServiceFactory;
 import net.fabricmc.mappingio.tree.MemoryMappingTree;
 
@@ -90,7 +91,7 @@ import net.fabricmc.mappingio.tree.MemoryMappingTree;
  * </ul>
  */
 @CacheableTask
-public abstract class GenerateForgePatchedJarTask extends DefaultTask {
+public abstract class GenerateForgePatchedJarTask extends ForgePatchedJarTask {
 	/** 任务名：消费侧（本仓库的测试与诊断）按它引用产出任务. */
 	public static final String NAME = "generateForgePatchedJar";
 
@@ -178,31 +179,6 @@ public abstract class GenerateForgePatchedJarTask extends DefaultTask {
 	@Input
 	public abstract Property<String> getDistAttribute();
 
-	/** 是否显式要求刷新（对应 {@code --refresh-dependencies}）；与配置期 {@code refreshDeps} 同源. */
-	@Input
-	public abstract Property<Boolean> getRefreshDeps();
-
-	/**
-	 * 跨进程锁的 key：与配置期 {@code withPatchedLock} 取同一个 key，两侧的生产才不会互相穿插.
-	 *
-	 * <p>是 {@code @Input} 而不是 {@code @Internal}：换了 MC/Forge 版本就是换了一份产物身份。
-	 */
-	@Input
-	public abstract Property<String> getLockKey();
-
-	/**
-	 * 跨进程锁所在目录.
-	 *
-	 * <p>{@code @Internal}：它只决定「在哪里互斥」，不决定产物内容；把它算进指纹会让同一份产物
-	 * 因为缓存目录搬家而重建。
-	 */
-	@Internal
-	public abstract Property<String> getLockRoot();
-
-	/** 产物：最终 patched jar（与配置期同一条路径）. */
-	@OutputFile
-	public abstract RegularFileProperty getOutputJar();
-
 	/** 产物：client-extra（与配置期同一条路径）；不产出时为未设置. */
 	@OutputFile
 	@Optional
@@ -210,13 +186,42 @@ public abstract class GenerateForgePatchedJarTask extends DefaultTask {
 
 	@TaskAction
 	public void generate() throws Exception {
+		final var mappings = getMappingsServiceOptions().getOrNull();
+		final String recipe = ArtifactReuse.semanticRecipe("forge-patched-final/v2", getLockKey().get(),
+				getCompleteForgeInput().get(), getClientExtraEnabled().get(), getPatchVersion().get(),
+				getNeoForge().get(), getForge().get(), getUnobfuscatedForge().get(), getRuntimeMojang().get(), getMerged().get(),
+				getRemapNamespace().get(), getCoreModNamespace().get(), getDistAttribute().get(),
+				getForgeJar().isPresent(), getForgeUserdevJar().isPresent(), getClientJar().isPresent(), getServerJar().isPresent(),
+				mappings != null, mappings == null ? null : mappings.getZipEntryPath().getOrNull());
+		final List<Path> inputs = new ArrayList<>(List.of(path(getAtPatchedJar())));
+		addOptional(inputs, getForgeJar());
+		addOptional(inputs, getForgeUserdevJar());
+		addOptional(inputs, getClientJar());
+		addOptional(inputs, getServerJar());
+
+		if (mappings != null) {
+			inputs.add(path(mappings.getMappings()));
+		}
+
+		final List<Path> outputs = new ArrayList<>(List.of(path(getOutputJar())));
+		addOptional(outputs, getClientExtraJar());
+		reuseOrProduce(recipe, inputs, outputs, () -> produce(recipe, inputs));
+	}
+
+	private void produce(String recipe, List<Path> inputs) throws Exception {
+		// 在同一把锁内决定修复范围。显式刷新、主包损坏、规则或输入变化均重建整批。
+		final Path primary = path(getOutputJar());
+		final Path extra = optionalPath(getClientExtraJar());
+		final boolean repairExtra = extra != null && !getRefreshDeps().get()
+				&& ArtifactReuse.canRetainPrimary(primary, recipe, extra, inputs);
+
 		try (var serviceFactory = new ScopedServiceFactory()) {
 			// 映射树在执行期从本任务声明的映射配置取：它与配置期路径
 			// （MinecraftPatchedProvider.getMappingTree）用的是同一个映射选项。
 			// 无混淆形态没有映射配置，此时不给映射树（生产实现按同一判据置 null）。
 			final MemoryMappingTree mappings;
 
-			if (getMappingsServiceOptions().isPresent()) {
+			if ((!repairExtra || getNeoForge().get()) && getMappingsServiceOptions().isPresent()) {
 				final TinyMappingsService.Options mappingsOptions = getMappingsServiceOptions().get();
 				final TinyMappingsService mappingsService = serviceFactory.get(mappingsOptions);
 				mappings = mappingsService.getMappingTree();
@@ -242,20 +247,14 @@ public abstract class GenerateForgePatchedJarTask extends DefaultTask {
 					getDistAttribute().get());
 
 			// 生产实现与配置期路径共用（见类注释）；输入与平台开关逐项取自本任务的声明
-			MinecraftPatchedProvider.produceFinalJarsForTask(
-					options,
-					path(getOutputJar()),
-					optionalPath(getClientExtraJar()),
-					Path.of(getLockRoot().get()),
-					getLockKey().get(),
-					// 任务已因输入变化而执行，不能只因旧产物的 manifest 仍有效就跳过重映射。
-					getRefreshDeps().get() || options.completeForgeInput(),
-					getLogger()::lifecycle);
+			if (repairExtra) {
+				getLogger().lifecycle("Forge 主包与输入指纹一致，仅修复 client-extra：{}", extra.getFileName());
+				MinecraftPatchedProvider.publishAtomically(extra, output ->
+						MinecraftPatchedProvider.runProduction(options, null, output, getLogger()::lifecycle));
+			} else {
+				MinecraftPatchedProvider.produceFinalJarsForTask(options, primary, extra, getLogger()::lifecycle);
+			}
 		}
-	}
-
-	private static Path path(RegularFileProperty property) {
-		return property.get().getAsFile().toPath();
 	}
 
 	private static @Nullable Path optionalPath(RegularFileProperty property) {

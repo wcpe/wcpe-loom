@@ -27,7 +27,6 @@ package net.fabricmc.loom.util.cache;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
@@ -84,7 +83,7 @@ import net.fabricmc.loom.util.FileSystemUtil;
  *       与 {@code AtomicFiles.move} 都返回之后）。内容先原子落位、标记后落位，中断只会留下
  *       「有内容、没标记」的产物 → 下次判为不可复用并重算，方向是安全的。</li>
  * </ul>
- * 写标记不改产物内容也不改其 mtime（扩展属性或独立的旁车文件），因此不影响产物自身的指纹与输出快照。
+ * 首次写入扩展属性可能影响文件的修改时间，因此不重复写入相同标记。
  */
 public final class ArtifactReuse {
 	/**
@@ -123,6 +122,37 @@ public final class ArtifactReuse {
 	private ArtifactReuse() {
 	}
 
+	/** {@return 由有序的布尔值、字符串、空值和列表生成的规则标识，标记中只保存参数摘要}. */
+	public static String semanticRecipe(String baseRecipe, Object... fields) {
+		final StringBuilder descriptor = new StringBuilder();
+		appendField(descriptor, baseRecipe);
+
+		for (Object field : fields) {
+			appendField(descriptor, field);
+		}
+
+		return baseRecipe + "#" + Checksum.of(descriptor.toString()).sha256().hex();
+	}
+
+	// 列表逐项编码，避免单个参数 "a, b" 和两个参数 "a"、"b" 的字符串表示相同。
+	private static void appendField(StringBuilder descriptor, @Nullable Object field) {
+		if (field == null) {
+			descriptor.append('N');
+		} else if (field instanceof Boolean flag) {
+			descriptor.append(flag ? 'T' : 'F');
+		} else if (field instanceof String value) {
+			descriptor.append('S').append(value.length()).append(':').append(value);
+		} else if (field instanceof List<?> list) {
+			descriptor.append('L').append(list.size()).append(':');
+
+			for (Object item : list) {
+				appendField(descriptor, item);
+			}
+		} else {
+			throw new IllegalArgumentException("不支持的产出规则字段类型：" + field.getClass());
+		}
+	}
+
 	/**
 	 * {@return 这（批）产物是否可以原样复用（输入没变 + 产物齐备且完好）}.
 	 *
@@ -141,9 +171,20 @@ public final class ArtifactReuse {
 	 */
 	public static boolean isReusable(Path anchor, String recipe, List<Path> outputs, List<Path> inputs) {
 		requireAnchor(anchor, outputs);
+		return checkSafely(anchor, recipe, outputs, inputs, false);
+	}
 
+	/**
+	 * 仅供持有生产锁的双产物修复使用，不能把返回值当作整批命中.
+	 * 主产物完整且与原输入、规则一致时，允许单独重建第二件，成功后调用方仍需登记整批产物。
+	 */
+	public static boolean canRetainPrimary(Path primary, String recipe, Path secondary, List<Path> inputs) {
+		return checkSafely(primary, recipe, List.of(primary, secondary), inputs, true);
+	}
+
+	private static boolean checkSafely(Path anchor, String recipe, List<Path> outputs, List<Path> inputs, boolean primaryOnly) {
 		try {
-			return check(anchor, recipe, outputs, inputs);
+			return check(anchor, recipe, outputs, inputs, primaryOnly);
 		} catch (FileSystemUtil.UnrecoverableZipException e) {
 			// 与 JarReusability 同一处置：吞掉只会让上层「重建 → 仍然打不开」地空转，应当尽早暴露
 			throw e;
@@ -160,7 +201,7 @@ public final class ArtifactReuse {
 	 * <p>**必须在全部产物内容已经完整落位之后调用**（{@link AtomicFiles#publish} 与 {@code AtomicFiles.move}
 	 * 都返回之后）。顺序反过来的话，中断会让标记先就位、内容后缺席，下一次构建就会把一批残缺产物判为可复用。
 	 *
-	 * <p>只写标记（用户扩展属性或旁车文件），不改产物内容、不改其 mtime。标记写不进去时应当让它抛出来：
+	 * <p>只写标记（用户扩展属性或旁车文件），不改产物内容。标记写不进去时应当让它抛出来：
 	 * 那样下次仍会重算（方向安全），但用户需要知道共享目录不可写。
 	 *
 	 * @param anchor 标记写到哪件产物上；必须属于 {@code outputs}
@@ -170,8 +211,40 @@ public final class ArtifactReuse {
 	 * @throws IOException 读不到产物或输入的元数据、或标记写不进去时
 	 */
 	public static void record(Path anchor, String recipe, List<Path> outputs, List<Path> inputs) throws IOException {
-		requireAnchor(anchor, outputs);
+		recordRows(anchor, recipe, outputs, inputRows(inputs));
+	}
 
+	/** 在生产前后核对输入，防止把旧产物登记到并发替换后的新输入名下. */
+	public static void produceAndRecord(Path anchor, String recipe, List<Path> outputs, List<Path> inputs, Producer producer) throws Exception {
+		requireAnchor(anchor, outputs);
+		final String before = inputRows(inputs);
+		producer.produce();
+
+		if (!before.equals(inputRows(inputs))) {
+			throw new IOException("生产期间输入发生变化，无法登记复用标记：" + anchor);
+		}
+
+		recordRows(anchor, recipe, outputs, before);
+	}
+
+	/** 负责完整发布本批产物的操作. */
+	@FunctionalInterface
+	public interface Producer {
+		void produce() throws Exception;
+	}
+
+	private static String inputRows(List<Path> inputs) throws IOException {
+		final StringBuilder rows = new StringBuilder();
+
+		for (Path input : inputs) {
+			appendRow(rows, INPUT_ROW, input);
+		}
+
+		return rows.toString();
+	}
+
+	private static void recordRows(Path anchor, String recipe, List<Path> outputs, String rows) throws IOException {
+		requireAnchor(anchor, outputs);
 		final StringBuilder builder = new StringBuilder(FORMAT).append(NEWLINE)
 				.append(RECIPE_ROW).append(FIELD).append(recipe);
 
@@ -179,11 +252,17 @@ public final class ArtifactReuse {
 			appendRow(builder, OUTPUT_ROW, output);
 		}
 
-		for (Path input : inputs) {
-			appendRow(builder, INPUT_ROW, input);
+		final String value = builder.append(rows).toString();
+
+		try {
+			if (AttributeHelper.readAttribute(anchor, ATTRIBUTE_KEY).filter(value::equals).isPresent()) {
+				return;
+			}
+		} catch (IOException e) {
+			LOGGER.debug("无法读取旧标记，重新写入：{}", anchor, e);
 		}
 
-		AttributeHelper.writeAttribute(anchor, ATTRIBUTE_KEY, builder.toString());
+		AttributeHelper.writeAttribute(anchor, ATTRIBUTE_KEY, value);
 	}
 
 	/**
@@ -197,7 +276,7 @@ public final class ArtifactReuse {
 	 */
 	public static void reportReused(Path anchor, String recipe) {
 		LOGGER.lifecycle("复用已有产物，跳过重算：{}（{}；输入指纹、产物完好性与大小均未变）",
-				anchor.toAbsolutePath(), recipe);
+				anchor.getFileName(), recipe);
 	}
 
 	private static void requireAnchor(Path anchor, List<Path> outputs) {
@@ -210,9 +289,11 @@ public final class ArtifactReuse {
 		throw new IllegalArgumentException("锚点产物不在产物列表里：%s".formatted(anchor));
 	}
 
-	private static boolean check(Path anchor, String recipe, List<Path> outputs, List<Path> inputs) throws IOException {
+	private static boolean check(Path anchor, String recipe, List<Path> outputs, List<Path> inputs, boolean primaryOnly) throws IOException {
 		// 第一层：产物齐备且完好。不能只判存在——共享缓存里的产物会被中断的就地写留下 0 字节或截断文件
-		for (Path output : outputs) {
+		final List<Path> reusable = primaryOnly ? List.of(anchor) : outputs;
+
+		for (Path output : reusable) {
 			if (!JarReusability.isReusable(output)) {
 				return false;
 			}
@@ -230,7 +311,12 @@ public final class ArtifactReuse {
 			return false;
 		}
 
-		return filesMatch(recorded.outputs(), outputs) && filesMatch(recorded.inputs(), inputs);
+		if (primaryOnly && (recorded.outputs().size() != 2 || !nameOf(outputs.get(1)).equals(recorded.outputs().get(1).name()))) {
+			return false;
+		}
+
+		final List<RecordedFile> expected = primaryOnly ? recorded.outputs().subList(0, 1) : recorded.outputs();
+		return filesMatch(expected, reusable) && filesMatch(recorded.inputs(), inputs);
 	}
 
 	/** {@return 逐个确认名称、大小和内容摘要与记录一致}. */
@@ -248,7 +334,7 @@ public final class ArtifactReuse {
 				return false;
 			}
 
-			// 同大小、mtime 和 inode 也可能是另一份字节，不能据此跳过摘要。
+			// 同大小的文件也可能是另一份字节，不能据此跳过摘要；mtime/fileKey 不参与判定。
 			if (!Checksum.of(file).sha256().hex().equals(entry.sha256())) {
 				return false;
 			}
@@ -258,13 +344,14 @@ public final class ArtifactReuse {
 	}
 
 	private static void appendRow(StringBuilder builder, String row, Path file) throws IOException {
-		final BasicFileAttributes attributes = Files.readAttributes(file, BasicFileAttributes.class);
 		builder.append(NEWLINE)
 				.append(row).append(FIELD)
 				.append(nameOf(file)).append(FIELD)
-				.append(attributes.size()).append(FIELD)
-				.append(attributes.lastModifiedTime().toMillis()).append(FIELD)
-				.append(fileKeyOf(attributes)).append(FIELD)
+				.append(Files.size(file)).append(FIELD)
+				// mtime/fileKey 只用于格式兼容的占位字段，不参与复用判定；记录它们会让
+				// 写入标记本身改变产物 mtime，导致同一标记每次都变化。
+				.append(0).append(FIELD)
+				.append(FIELD)
 				.append(Checksum.of(file).sha256().hex());
 	}
 
@@ -329,7 +416,7 @@ public final class ArtifactReuse {
 			return null;
 		}
 
-		return new RecordedFile(fields[1], size, lastModified, fields[4], fields[5]);
+		return new RecordedFile(fields[1], size, fields[5]);
 	}
 
 	private static @Nullable Long parseLong(String value) {
@@ -345,14 +432,8 @@ public final class ArtifactReuse {
 		return name == null ? path.toString() : name.toString();
 	}
 
-	/** {@return 与 v1 记录兼容的文件标识；文件系统不提供时为空字符串}. */
-	private static String fileKeyOf(BasicFileAttributes attributes) {
-		final Object fileKey = attributes.fileKey();
-		return fileKey == null ? "" : fileKey.toString();
-	}
-
 	/** 一个产物或输入在记录里的那一行. */
-	private record RecordedFile(String name, long size, long lastModified, String fileKey, String sha256) {
+	private record RecordedFile(String name, long size, String sha256) {
 	}
 
 	/** 一件锚点产物上记录下来的「由谁生成」. */
