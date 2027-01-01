@@ -157,3 +157,4 @@
 0157-forge-reuse-patched-chain.patch
 0158-mod-cache-remap-context.patch
 0159-ide-reuse-source-resolution.patch
+0160-neutral-loom-diagnostics.patch

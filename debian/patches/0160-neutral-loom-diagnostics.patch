@@ -1,0 +1,71 @@
+From: wcpe <wcpe@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:02:18 +0800
+Subject: =?utf-8?b?cmVmYWN0b3IoZm9yZ2UpOiDnu5/kuIDor4rmlq3lvIDlhbPlkb3lkI0=?=
+ =?utf-8?b?5bm25riF55CG546v5aKD55u45YWz56S65L6L?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+使用 LOOM_DIAG_KEEP_MCP_CACHE 或 loom.diag.keepMcpCache 按需保留中间目录，默认仍在任务结束时清理。移除注释中的特定工程示例。
+
+Origin: vendor, wcpe-loom
+Forwarded: not-needed
+Patch-Name: neutral-loom-diagnostics
+---
+ .../fabricmc/loom/configuration/mods/ModConfigurationRemapper.java  | 6 +-----
+ .../net/fabricmc/loom/task/GenerateForgePatchedSourcesTask.java     | 4 ++--
+ .../pipeline/ProcessMinecraftJarTaskConfigurationCacheTest.groovy   | 2 +-
+ 3 files changed, 4 insertions(+), 8 deletions(-)
+
+diff --git a/src/main/java/net/fabricmc/loom/configuration/mods/ModConfigurationRemapper.java b/src/main/java/net/fabricmc/loom/configuration/mods/ModConfigurationRemapper.java
+index 948db3c..ed97e07 100644
+--- a/src/main/java/net/fabricmc/loom/configuration/mods/ModConfigurationRemapper.java
++++ b/src/main/java/net/fabricmc/loom/configuration/mods/ModConfigurationRemapper.java
+@@ -242,10 +242,6 @@ public class ModConfigurationRemapper {
+ 			// 任务接管**整批**依赖，而非仅「缓存失效的那些」：任务拥有产出目录，未纳入本批的产出
+ 			// 不会被写出，消费方的文件依赖就会悬空。产物有效性改由 Gradle 的 up-to-date 与构建
+ 			// 缓存判定，isCacheInvalid / refreshDeps 这套手写判据随之退休（见架构 §5.1）。
+-			//
+-			// 性能影响**未测**：曾有一次 AllinCore 对照（2m01s→14m14s）看似回退，但随后发现
+-			// 该机同时有 8 个 Gradle daemon 并发、同一指标在 41s~28m51s 间飘，故那次对照无效。
+-			// 需在安静机器或 CI 上做 A/B 才能定论。
+ 			final RemappedModArtifacts remappedArtifacts = registerRemapTask(
+ 					project, sourceConfig.get().getName(), modDependencies, extension.getMappingConfiguration(), kotlin.get());
+ 
+@@ -295,7 +291,7 @@ public class ModConfigurationRemapper {
+ 		// 关键：这里的配置解析必须**惰性**。旧路径由 toRemap 过滤保护——processMods 只在存在
+ 		// 缓存失效依赖时才被调用，暖构建时整段不执行。改成任务后若无条件在配置期解析
+ 		// getSourceConfiguration().get().getFiles()，每次配置都要把所有 remap 配置连同其
+-		// *Copy 变体解析一遍（实测 MPMT 41s→4m37s、AllinCore 2m01s→14m14s）。
++		// *Copy 变体解析一遍。
+ 		// 用 provider 推迟到任务输入快照时刻：任务不执行（如 :help）就完全不解析。
+ 		final Set<File> inputsBeingRemapped = modDependencies.stream()
+ 				.map(dep -> dep.getInputFile().toFile())
+diff --git a/src/main/java/net/fabricmc/loom/task/GenerateForgePatchedSourcesTask.java b/src/main/java/net/fabricmc/loom/task/GenerateForgePatchedSourcesTask.java
+index d32d3c2..3177365 100644
+--- a/src/main/java/net/fabricmc/loom/task/GenerateForgePatchedSourcesTask.java
++++ b/src/main/java/net/fabricmc/loom/task/GenerateForgePatchedSourcesTask.java
+@@ -388,8 +388,8 @@ public abstract class GenerateForgePatchedSourcesTask extends AbstractLoomTask {
+ 			// 诊断开关：保留中间目录，便于定位 MCP 链在哪一步失败（默认关闭）。
+ 			// 除环境变量外也接受 -D 系统属性：Gradle daemon 会复用已有进程，命令行前置的环境变量
+ 			// 未必进入执行任务的 JVM，而 -D 由 Gradle 显式传递给 daemon，定位问题更可靠。
+-			final boolean keepCache = Boolean.parseBoolean(System.getenv("ALLINCORE_DIAG_KEEP_MCP_CACHE"))
+-					|| Boolean.parseBoolean(System.getProperty("allincore.diag.keepMcpCache"));
++			final boolean keepCache = Boolean.parseBoolean(System.getenv("LOOM_DIAG_KEEP_MCP_CACHE"))
++					|| Boolean.parseBoolean(System.getProperty("loom.diag.keepMcpCache"));
+ 
+ 			if (!keepCache) {
+ 				deleteDirectory(mcpCache);
+diff --git a/src/test/groovy/net/fabricmc/loom/test/integration/pipeline/ProcessMinecraftJarTaskConfigurationCacheTest.groovy b/src/test/groovy/net/fabricmc/loom/test/integration/pipeline/ProcessMinecraftJarTaskConfigurationCacheTest.groovy
+index 6d52e74..218e67e 100644
+--- a/src/test/groovy/net/fabricmc/loom/test/integration/pipeline/ProcessMinecraftJarTaskConfigurationCacheTest.groovy
++++ b/src/test/groovy/net/fabricmc/loom/test/integration/pipeline/ProcessMinecraftJarTaskConfigurationCacheTest.groovy
+@@ -47,7 +47,7 @@ import static org.gradle.testkit.runner.TaskOutcome.UP_TO_DATE
+  * 单元测试抓不到它：{@code @Internal} 属性照样要序列化，而「能不能序列化」只有在真实构建里才被问到。
+  *
+  * <h2>为什么用 {@code problems=fail}</h2>
+- * 待测项目（AllinCore）开的是 {@code org.gradle.configuration-cache.problems=fail}，
++ * 测试夹具启用 {@code org.gradle.configuration-cache.problems=fail}，
+  * 存储阶段出问题即构建失败。这里用同一个开关，让「有 CC 问题」这件事在测试里就是失败，
+  * 而不是靠扫输出文本——文本断言会随 Gradle 版本漂移，而这个开关是 Gradle 的正式行为。
+  *
