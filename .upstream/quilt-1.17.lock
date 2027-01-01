@@ -1,14 +1,17 @@
 {
   "format": 1,
   "upstream": "026ce8305cb7eabc85d918d9be99d6ba95a0900b",
-  "packaging": "93adc95cba9271916544f3a6443afbdc6cc05fcf",
-  "quilt_tree": "5d5538e6b52026178b6ee13d50d325c20c1c038d",
-  "view_parent": "b2e449d257263205902726175cf4ebe62c85263c",
-  "view_end": "98e53844677e68afe7ee37f9c8c92e07048bc2e1",
-  "metadata_end": "ad8e290f5187a3d19ad894f558984ec83b95a461",
+  "packaging": "f2b0263bba98800e1b4bae59240d0acf33515696",
+  "quilt_tree": "95fc7e2c560cb9cefbfa54ab1e6db8716c9ae8e0",
+  "view_parent": "4776b19e763c2fd6297173c08bcf435a1d056064",
+  "view_end": "c930b6c98a2d3e09ebd4c163ca4318e1816806a1",
+  "metadata_end": "28f62c68891a1b564f175e8886e7e6497005e7c8",
   "view_items": [
-    "0154-fix-forge-pre-patch.patch",
-    "0155-mod-sources-recheck.patch"
+    "0156-zip-stream-stored-entries.patch",
+    "0157-forge-reuse-patched-chain.patch",
+    "0158-mod-cache-remap-context.patch",
+    "0159-ide-reuse-source-resolution.patch",
+    "0160-neutral-loom-diagnostics.patch"
   ],
   "overlays": {
     ".github/release.yml": [
@@ -75,7 +78,7 @@
       ],
       [
         "100644",
-        "545108bc1009d715d78b1f03e060232415672594"
+        "6fce2a19ccf79f828721fbd0af98f1416bccf8bd"
       ]
     ],
     ".upstream/migration-1.17.md": [
@@ -158,14 +161,14 @@
       ],
       [
         "100644",
-        "34eb056ea69d092de6013bc2ceb984e4ca876e94"
+        "847c97ca96019f85e60a2bb4abd5080a81df1446"
       ]
     ],
     "CLAUDE.md": [
       null,
       [
         "100644",
-        "9e44887270802c99cb91fd2edbaf8cbf9e97c972"
+        "a5a64f39e294933d69df2719393689fd4167063a"
       ]
     ],
     "README.md": [
