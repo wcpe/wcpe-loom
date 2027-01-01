@@ -117,6 +117,7 @@ public class SourceRemapper {
 					return;
 				}
 
+				final long start = System.nanoTime();
 				logger.progress("remapping sources - " + source.getName());
 				Files.deleteIfExists(destination.toPath());
 				remapSourcesInner(source, destination);
@@ -128,6 +129,7 @@ public class SourceRemapper {
 				// Set the remapped sources creation date to match the sources if we're likely succeeded in making it
 				destination.setLastModified(source.lastModified());
 				completionCallback.run();
+				project.getLogger().info("Loom 源码重映射：耗时 {} 微秒", (System.nanoTime() - start) / 1000);
 			} catch (Exception e) {
 				// Failed to remap, lets clean up to ensure we try again next time
 				destination.delete();
@@ -190,8 +192,11 @@ public class SourceRemapper {
 
 				progressLogger.completed();
 
-				// TODO: FIXME - WORKAROUND https://github.com/FabricMC/fabric-loom/issues/45
-				System.gc();
+				// 等锁期间其他项目已完成整批源码时，没有创建 Mercury，无需触发全堆回收。
+				if (mercury != null) {
+					System.gc();
+				}
+
 				return null;
 			});
 		} catch (RuntimeException e) {

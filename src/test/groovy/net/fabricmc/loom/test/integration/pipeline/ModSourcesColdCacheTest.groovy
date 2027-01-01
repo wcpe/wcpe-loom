@@ -145,6 +145,9 @@ class ModSourcesColdCacheTest extends Specification implements GradleProjectTest
 		// modImplementation 同时进 compile/runtime 两条复制配置；同一条 sources 只允许真正计算一次。
 		warm.output.count(":remapping source jar") == 1
 		warm.output.count("Skipping duplicate mod sources remapping") == 1
+		warm.output.count("Loom 源码解析：制品 1，查询组件 1，") == 1
+		warm.output.contains("Loom 源码解析：制品 1，查询组件 0，")
+		warm.output.count("Loom 源码重映射：耗时") == 1
 	}
 
 	/** 从构建输出里取出 named MC jar 的路径. */

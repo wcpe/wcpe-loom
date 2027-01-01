@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
@@ -167,6 +168,8 @@ public class ModConfigurationRemapper {
 		// any mods are remapped since remapping needs the dependencies provided by that data.
 		final Map<Provider<? extends Configuration>, List<ModDependency>> dependenciesBySourceConfig = new HashMap<>();
 		AsyncCache<ArtifactMetadata> metaCache = getSharedMetaCache(project);
+		// 一次项目发现内共享成功解析的组件，包括明确没有源码的组件。失败的查询允许后续配置重试。
+		final Map<ComponentIdentifier, Optional<Path>> sources = new HashMap<>();
 		final Supplier<Provider<KotlinClasspathService.Options>> kotlin = Lazy.of(() -> KotlinClasspathService.createOptions(project));
 		configsToRemap.forEach((sourceConfig, remappedConfig) -> {
 			/*
@@ -174,7 +177,7 @@ public class ModConfigurationRemapper {
 			remappedConfig - The target configuration where the remapped artifacts go
 			 */
 			final NamedDomainObjectProvider<? extends Configuration> clientRemappedConfig = clientConfigsToRemap.get(sourceConfig);
-			List<ArtifactRef> artifactRefs = resolveArtifacts(project, sourceConfig);
+			List<ArtifactRef> artifactRefs = resolveArtifacts(project, sourceConfig, sources);
 			Map<ArtifactRef, ArtifactMetadata> metadataMap = getMetadata(artifactRefs, metaCache, project, extension.getPlatform().get(), extension.getDefaultMixinRemapTypeEnum().get());
 			final List<ModDependency> modDependencies = new ArrayList<>();
 
@@ -463,6 +466,11 @@ public class ModConfigurationRemapper {
 	}
 
 	private static Map<ArtifactRef, ArtifactMetadata> getMetadata(List<ArtifactRef> artifacts, AsyncCache<ArtifactMetadata> cache, @Nullable Project project, ModPlatform platform, ArtifactMetadata.MixinRemapType defaultMixinRemapType) {
+		if (artifacts.isEmpty()) {
+			return Map.of();
+		}
+
+		final long start = System.nanoTime();
 		var futures = new HashMap<ArtifactRef, CompletableFuture<ArtifactMetadata>>();
 		final boolean lenient = project != null && GradleUtils.getBooleanProperty(project, Constants.Properties.IGNORE_DEPENDENCY_LOOM_VERSION_VALIDATION);
 
@@ -480,7 +488,9 @@ public class ModConfigurationRemapper {
 			futures.put(artifact, future);
 		}
 
-		return AsyncCache.joinMap(futures);
+		final Map<ArtifactRef, ArtifactMetadata> result = AsyncCache.joinMap(futures);
+		LOGGER.info("Loom 元数据解析：制品 {}，耗时 {} 微秒", result.size(), (System.nanoTime() - start) / 1000);
+		return result;
 	}
 
 	private static void createConstraints(ArtifactRef artifact, NamedDomainObjectProvider<? extends Configuration> targetConfig, Provider<? extends Configuration> sourceConfig, DependencyHandler dependencies) {
@@ -504,7 +514,7 @@ public class ModConfigurationRemapper {
 		}
 	}
 
-	private static List<ArtifactRef> resolveArtifacts(Project project, Provider<? extends Configuration> configuration) {
+	private static List<ArtifactRef> resolveArtifacts(Project project, Provider<? extends Configuration> configuration, Map<ComponentIdentifier, Optional<Path>> sourcesByComponent) {
 		final List<ArtifactRef> artifacts = new ArrayList<>();
 
 		final Set<ResolvedArtifact> resolvedArtifacts = configuration.get().getResolvedConfiguration().getResolvedArtifacts();
@@ -514,7 +524,7 @@ public class ModConfigurationRemapper {
 		// 避免在配置阶段为「用不到的东西」做一次完整制品解析。
 		// 守卫口径与 scheduleSourcesRemapping 保持一致。
 		final Map<ResolvedArtifact, Path> sourcesMap = shouldRemapSourcesInConfigurationPhase(project)
-				? downloadAllSources(project, resolvedArtifacts)
+				? downloadAllSources(project, resolvedArtifacts, sourcesByComponent)
 				: Map.of();
 
 		for (ResolvedArtifact artifact : resolvedArtifacts) {
@@ -545,38 +555,48 @@ public class ModConfigurationRemapper {
 	}
 
 	public static Map<ResolvedArtifact, Path> downloadAllSources(Project project, Set<ResolvedArtifact> resolvedArtifacts) {
-		if (isCIBuild()) {
+		return downloadAllSources(project, resolvedArtifacts, new HashMap<>());
+	}
+
+	private static Map<ResolvedArtifact, Path> downloadAllSources(Project project, Set<ResolvedArtifact> resolvedArtifacts,
+			Map<ComponentIdentifier, Optional<Path>> sourcesByComponent) {
+		if (isCIBuild() || resolvedArtifacts.isEmpty()) {
 			return Map.of();
 		}
 
-		final DependencyHandler dependencies = project.getDependencies();
-
-		List<ComponentIdentifier> componentIdentifiers = resolvedArtifacts.stream()
+		final long start = System.nanoTime();
+		final List<ComponentIdentifier> missing = resolvedArtifacts.stream()
 				.map(ResolvedArtifact::getId)
 				.map(ComponentArtifactIdentifier::getComponentIdentifier)
+				.distinct()
+				.filter(id -> !sourcesByComponent.containsKey(id))
 				.toList();
 
-		//noinspection unchecked
-		ArtifactResolutionQuery query = dependencies.createArtifactResolutionQuery()
-				.forComponents(componentIdentifiers)
-				.withArtifacts(JvmLibrary.class, SourcesArtifact.class);
+		if (!missing.isEmpty()) {
+			final ArtifactResolutionQuery query = project.getDependencies().createArtifactResolutionQuery()
+					.forComponents(missing)
+					.withArtifacts(JvmLibrary.class, SourcesArtifact.class);
 
-		// Run a single query for all of the artifacts, this will allow them to be resolved in parallel before they are queried individually
-		Set<ComponentArtifactsResult> resolvedSources = query.execute().getResolvedComponents();
-		Map<ResolvedArtifact, Path> sources = new HashMap<>();
+			for (ComponentArtifactsResult component : query.execute().getResolvedComponents()) {
+				final Path source = getSourcesPath(component);
 
-		for (ResolvedArtifact resolvedArtifact : resolvedArtifacts) {
-			for (ComponentArtifactsResult sourceArtifact : resolvedSources) {
-				if (sourceArtifact.getId().equals(resolvedArtifact.getId().getComponentIdentifier())) {
-					Path sourcesPath = getSourcesPath(sourceArtifact);
-
-					if (sourcesPath != null) {
-						sources.put(resolvedArtifact, sourcesPath);
-					}
+				if (source != null || component.getArtifacts(SourcesArtifact.class).isEmpty()) {
+					sourcesByComponent.put(component.getId(), Optional.ofNullable(source));
 				}
 			}
 		}
 
+		final Map<ResolvedArtifact, Path> sources = new HashMap<>();
+
+		for (ResolvedArtifact artifact : resolvedArtifacts) {
+			final Optional<Path> source = sourcesByComponent.get(artifact.getId().getComponentIdentifier());
+
+			if (source != null) {
+				source.ifPresent(path -> sources.put(artifact, path));
+			}
+		}
+
+		LOGGER.info("Loom 源码解析：制品 {}，查询组件 {}，耗时 {} 微秒", resolvedArtifacts.size(), missing.size(), (System.nanoTime() - start) / 1000);
 		return sources;
 	}
 
