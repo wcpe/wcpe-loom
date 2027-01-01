@@ -24,6 +24,7 @@
 
 package net.fabricmc.loom.util;
 
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -33,7 +34,6 @@ import java.util.Calendar;
 import java.util.Comparator;
 import java.util.GregorianCalendar;
 import java.util.Map;
-import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -47,6 +47,8 @@ public class ZipReprocessorUtil {
 	private ZipReprocessorUtil() { }
 
 	private static final String META_INF = "META-INF/";
+	// ZIP 表头由许多很小的写操作组成。一个归档只用一个写缓冲，不改变条目内容或压缩级别。
+	private static final int ZIP_WRITE_BUFFER = 64 * 1024;
 
 	// See https://docs.oracle.com/en/java/javase/20/docs/specs/jar/jar.html#signed-jar-file
 	public static boolean isSpecialFile(String zipEntryName) {
@@ -108,7 +110,7 @@ public class ZipReprocessorUtil {
 		final Path tempFile = file.resolveSibling(file.getFileName() + ".tmp");
 
 		try (var zipFile = new ZipFile(file.toFile());
-				var fileOutputStream = Files.newOutputStream(tempFile)) {
+				var fileOutputStream = new BufferedOutputStream(Files.newOutputStream(tempFile), ZIP_WRITE_BUFFER)) {
 			final ZipEntry[] entries;
 
 			if (reproducibleFileOrder) {
@@ -128,11 +130,7 @@ public class ZipReprocessorUtil {
 					setConstantFileTime(newEntry);
 					newEntry.setMethod(stored ? ZipEntry.STORED : ZipEntry.DEFLATED);
 
-					if (stored) {
-						copyUncompressedZipEntry(zipOutputStream, newEntry, zipFile.getInputStream(entry));
-					} else {
-						copyZipEntry(zipOutputStream, newEntry, zipFile.getInputStream(entry));
-					}
+					copyArchiveEntry(zipFile, entry, zipOutputStream, newEntry);
 				}
 			}
 		}
@@ -144,7 +142,7 @@ public class ZipReprocessorUtil {
 		final Path tempFile = file.resolveSibling(file.getFileName() + ".tmp");
 
 		try (var zipFile = new ZipFile(file.toFile());
-				var fileOutputStream = Files.newOutputStream(tempFile)) {
+				var fileOutputStream = new BufferedOutputStream(Files.newOutputStream(tempFile), ZIP_WRITE_BUFFER)) {
 			ZipEntry[] entries;
 
 			if (reproducibleFileOrder) {
@@ -169,11 +167,7 @@ public class ZipReprocessorUtil {
 
 					newEntry.setMethod(zipEntryCompressionMethod(zipEntryCompression));
 
-					if (zipEntryCompression == ZipEntryCompression.STORED) {
-						copyUncompressedZipEntry(zipOutputStream, newEntry, zipFile.getInputStream(entry));
-					} else {
-						copyZipEntry(zipOutputStream, newEntry, zipFile.getInputStream(entry));
-					}
+					copyArchiveEntry(zipFile, entry, zipOutputStream, newEntry);
 				}
 			}
 		}
@@ -193,7 +187,7 @@ public class ZipReprocessorUtil {
 		final Path tempFile = file.resolveSibling(file.getFileName() + ".tmp");
 
 		try (var zipFile = new ZipFile(file.toFile());
-				var fileOutputStream = Files.newOutputStream(tempFile)) {
+				var fileOutputStream = new BufferedOutputStream(Files.newOutputStream(tempFile), ZIP_WRITE_BUFFER)) {
 			ZipEntry[] entries = zipFile.stream().toArray(ZipEntry[]::new);
 			boolean found = false;
 
@@ -201,12 +195,17 @@ public class ZipReprocessorUtil {
 				for (ZipEntry entry : entries) {
 					if (entry.getName().equals(path)) {
 						found = true;
-						byte[] transformed = transformer.apply(zipFile.getInputStream(entry).readAllBytes());
+						final byte[] transformed;
+
+						try (InputStream input = zipFile.getInputStream(entry)) {
+							transformed = transformer.apply(input.readAllBytes());
+						}
+
 						var newEntry = new ZipEntry(path);
 						setConstantFileTime(newEntry);
 						copyZipEntry(zipOutputStream, newEntry, new ByteArrayInputStream(transformed));
 					} else {
-						copyZipEntry(zipOutputStream, entry, zipFile.getInputStream(entry));
+						copyArchiveEntry(zipFile, entry, zipOutputStream, entry);
 					}
 				}
 			}
@@ -238,7 +237,7 @@ public class ZipReprocessorUtil {
 		final Path tempFile = file.resolveSibling(file.getFileName() + ".tmp");
 
 		try (var zipFile = new ZipFile(file.toFile());
-				var fileOutputStream = Files.newOutputStream(tempFile)) {
+				var fileOutputStream = new BufferedOutputStream(Files.newOutputStream(tempFile), ZIP_WRITE_BUFFER)) {
 			ZipEntry[] entries = zipFile.stream().toArray(ZipEntry[]::new);
 
 			try (var zipOutputStream = new ZipOutputStream(fileOutputStream)) {
@@ -248,7 +247,7 @@ public class ZipReprocessorUtil {
 						throw new IllegalArgumentException("Zip file (%s) already contains entry (%s)".formatted(file.getFileName().toString(), path));
 					}
 
-					copyZipEntry(zipOutputStream, entry, zipFile.getInputStream(entry));
+					copyArchiveEntry(zipFile, entry, zipOutputStream, entry);
 				}
 
 				// Append the new entry
@@ -275,7 +274,7 @@ public class ZipReprocessorUtil {
 		final Path tempFile = file.resolveSibling(file.getFileName() + ".tmp");
 
 		try (var zipFile = new ZipFile(file.toFile());
-				var fileOutputStream = Files.newOutputStream(tempFile)) {
+				var fileOutputStream = new BufferedOutputStream(Files.newOutputStream(tempFile), ZIP_WRITE_BUFFER)) {
 			ZipEntry[] entries = zipFile.stream().toArray(ZipEntry[]::new);
 
 			try (var zipOutputStream = new ZipOutputStream(fileOutputStream)) {
@@ -284,7 +283,7 @@ public class ZipReprocessorUtil {
 						throw new IllegalArgumentException("Zip file (%s) already contains entry (%s)".formatted(file.getFileName().toString(), entry.getName()));
 					}
 
-					copyZipEntry(zipOutputStream, entry, zipFile.getInputStream(entry));
+					copyArchiveEntry(zipFile, entry, zipOutputStream, entry);
 				}
 
 				for (Map.Entry<String, Path> path : paths.entrySet()) {
@@ -308,19 +307,18 @@ public class ZipReprocessorUtil {
 		zipOutputStream.closeEntry();
 	}
 
-	private static void copyUncompressedZipEntry(ZipOutputStream zipOutputStream, ZipEntry entry, InputStream inputStream) throws IOException {
-		// We need to read the entire input stream to calculate the CRC32 checksum and the size of the entry.
-		final byte[] data = inputStream.readAllBytes();
+	private static void copyArchiveEntry(ZipFile source, ZipEntry original, ZipOutputStream output, ZipEntry target) throws IOException {
+		// 未改写条目的大小与 CRC 已在中央目录中，STORED 写出时仍由 closeEntry 验证。
+		// 每条读完立即归还解压器，不能等整个 Minecraft 归档关闭才回收。
+		try (InputStream input = source.getInputStream(original)) {
+			if (target.getMethod() == ZipEntry.STORED) {
+				target.setCrc(original.getCrc());
+				target.setSize(original.getSize());
+				target.setCompressedSize(original.getSize());
+			}
 
-		var crc = new CRC32();
-		crc.update(data);
-		entry.setCrc(crc.getValue());
-		entry.setSize(data.length);
-		entry.setCompressedSize(data.length);
-
-		zipOutputStream.putNextEntry(entry);
-		zipOutputStream.write(data, 0, data.length);
-		zipOutputStream.closeEntry();
+			copyZipEntry(output, target, input);
+		}
 	}
 
 	private static void setConstantFileTime(ZipEntry entry) {

@@ -27,7 +27,9 @@ package net.fabricmc.loom.test.unit
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.time.ZoneId
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 import com.google.gson.JsonObject
@@ -330,5 +332,47 @@ class ZipUtilsTest extends Specification {
 
 		then:
 		thrown(RuntimeException)
+	}
+
+	def "规范化混合归档保留原压缩方式、内容和稳定字节"() {
+		given:
+		def file = Files.createTempFile("mixed", ".jar")
+		def data = "example".getBytes(StandardCharsets.UTF_8)
+		def crc = new CRC32()
+		crc.update(data)
+		new ZipOutputStream(Files.newOutputStream(file)).withCloseable { out ->
+			def stored = new ZipEntry("z.txt")
+			stored.method = ZipEntry.STORED
+			stored.size = data.length
+			stored.crc = crc.value
+			out.putNextEntry(stored)
+			out.write(data)
+			out.closeEntry()
+			out.putNextEntry(new ZipEntry("a.txt"))
+			out.write(data)
+			out.closeEntry()
+		}
+
+		when:
+		ZipReprocessorUtil.reprocessZipPreservingCompression(file, true)
+		def first = Files.readAllBytes(file)
+		ZipReprocessorUtil.reprocessZipPreservingCompression(file, true)
+		def methods = new ZipFile(file.toFile()).withCloseable {
+			it.entries().collect { entry ->
+				entry.method
+			}
+		}
+
+		then:
+		Files.readAllBytes(file) == first
+		methods == [
+			ZipEntry.DEFLATED,
+			ZipEntry.STORED
+		]
+		ZipUtils.unpack(file, "z.txt") == data
+		ZipUtils.unpack(file, "a.txt") == data
+
+		cleanup:
+		Files.deleteIfExists(file)
 	}
 }
