@@ -47,6 +47,7 @@ import kotlin.metadata.ClassKind
 import kotlin.metadata.KmClass
 import kotlin.metadata.KmClassifier
 import kotlin.metadata.KmEnumEntry
+import kotlin.metadata.KmFlexibleTypeUpperBound
 import kotlin.metadata.KmFunction
 import kotlin.metadata.KmPackage
 import kotlin.metadata.KmType
@@ -54,6 +55,7 @@ import kotlin.metadata.KmTypeAlias
 import kotlin.metadata.KmTypeParameter
 import kotlin.metadata.KmTypeProjection
 import kotlin.metadata.KmVariance
+import kotlin.metadata.isNullable
 import kotlin.metadata.Visibility
 import kotlin.metadata.jvm.JvmMetadataVersion
 import kotlin.metadata.jvm.KotlinClassMetadata
@@ -132,6 +134,14 @@ class KotlinDeclarationNamesTest {
         assertTrue(KotlinAliasReference("old/Boxes", use, box(integer())).matches(definition))
         val text = KmType().apply { classifier = KmClassifier.Class("kotlin/String") }
         assertFalse(KotlinAliasReference("old/Boxes", use, box(text)).matches(definition))
+        fun platform(element: KmType) = box(integer()).apply {
+            flexibleTypeUpperBound = KmFlexibleTypeUpperBound(
+                box(element).apply { isNullable = true },
+                "kotlin.jvm.PlatformType",
+            )
+        }
+        assertTrue(KotlinAliasReference("old/Boxes", use, platform(integer())).matches(definition))
+        assertFalse(KotlinAliasReference("old/Boxes", use, platform(text)).matches(definition))
     }
 
     @Test

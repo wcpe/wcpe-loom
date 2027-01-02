@@ -190,7 +190,13 @@ internal class KotlinCallableDeclarations : TinyRemapper.AnalyzeVisitorProvider 
         val pkg = name.substringBeforeLast('/', "")
         val simple = name.substringAfterLast('/')
         val hosts = fileOwners[pkg] ?: return name
-        if (hosts.none { environment.remapper.mapType(it).substringBeforeLast('/', "") != pkg }) return name
+        // pn 是逻辑声明包。宿主原本就在不同物理包中时，不能据此断定发生了迁包。
+        if (hosts.none { host ->
+                val original = host.substringBeforeLast('/', "")
+                environment.remapper.mapType(host).substringBeforeLast('/', "") != original &&
+                    source(environment, host)?.targetPackage(environment.remapper.mapType(host)) != pkg
+            }
+        ) return name
         val use = source(environment, caller)
         val visible = mutableSetOf<String>()
         val inputs = mutableSetOf<String>()
@@ -386,11 +392,19 @@ internal class KotlinAliasReference(
         val parameter = template.classifier as? KmClassifier.TypeParameter
         val bound = parameter?.let { arguments[it.id] }
         if (bound != null) return matchesType(bound.type, actual, emptyMap(), nullable || template.isNullable)
+        val upper = actual.flexibleTypeUpperBound
+        val boundsMatch = if (template.flexibleTypeUpperBound == null && upper?.typeFlexibilityId == "kotlin.jvm.PlatformType") {
+            // Java 调用在使用点引入平台类型时，上下界仍必须是同一别名的合法实参展开。
+            upper.type.flexibleTypeUpperBound == null &&
+                matchesType(template, upper.type, arguments, upper.type.isNullable)
+        } else {
+            matchesType(template.flexibleTypeUpperBound?.type, upper?.type, arguments)
+        }
         if (template.classifier != actual.classifier || (nullable || template.isNullable) != actual.isNullable ||
             template.isSuspend != actual.isSuspend || template.isDefinitelyNonNull != actual.isDefinitelyNonNull ||
             template.arguments.size != actual.arguments.size ||
             !matchesType(template.outerType, actual.outerType, arguments) ||
-            !matchesType(template.flexibleTypeUpperBound?.type, actual.flexibleTypeUpperBound?.type, arguments)
+            !boundsMatch
         ) {
             return false
         }
