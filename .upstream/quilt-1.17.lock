@@ -1,17 +1,13 @@
 {
   "format": 1,
   "upstream": "026ce8305cb7eabc85d918d9be99d6ba95a0900b",
-  "packaging": "f2b0263bba98800e1b4bae59240d0acf33515696",
-  "quilt_tree": "95fc7e2c560cb9cefbfa54ab1e6db8716c9ae8e0",
-  "view_parent": "4776b19e763c2fd6297173c08bcf435a1d056064",
-  "view_end": "c930b6c98a2d3e09ebd4c163ca4318e1816806a1",
-  "metadata_end": "28f62c68891a1b564f175e8886e7e6497005e7c8",
+  "packaging": "83ad00cefac3cd7cc795622724ca1e9503dc127b",
+  "quilt_tree": "8df2a45752d63de7a9865804e97178e413842bf4",
+  "view_parent": "abff30244bd2746166367611ee624b7560d980ac",
+  "view_end": "a24dc02a4f89b467d797831dea4368ea12147a7c",
+  "metadata_end": "9b9a60977feeca52ab6862585fb2a53929273b49",
   "view_items": [
-    "0156-zip-stream-stored-entries.patch",
-    "0157-forge-reuse-patched-chain.patch",
-    "0158-mod-cache-remap-context.patch",
-    "0159-ide-reuse-source-resolution.patch",
-    "0160-neutral-loom-diagnostics.patch"
+    "0161-kotlin-member-remapping.patch"
   ],
   "overlays": {
     ".github/release.yml": [
@@ -78,7 +74,7 @@
       ],
       [
         "100644",
-        "6fce2a19ccf79f828721fbd0af98f1416bccf8bd"
+        "1d63fafc4f7aaf96068a2e6ad57bdbc3ff9580ba"
       ]
     ],
     ".upstream/migration-1.17.md": [
@@ -154,6 +150,13 @@
         "7f6d78ed80e03fed02ac290240b129bd48bbc5ae"
       ]
     ],
+    ".upstream/releases/wcpe-v1.17.26.md": [
+      null,
+      [
+        "100644",
+        "0bdda6cd22d95855e8d3df6b803ff2f59461a4c0"
+      ]
+    ],
     "AGENTS.md": [
       [
         "100644",
@@ -161,14 +164,14 @@
       ],
       [
         "100644",
-        "847c97ca96019f85e60a2bb4abd5080a81df1446"
+        "e824dd996899f54e0b094e0805be2f8e0163af78"
       ]
     ],
     "CLAUDE.md": [
       null,
       [
         "100644",
-        "a5a64f39e294933d69df2719393689fd4167063a"
+        "b7eaabf137767ef751af0c9a87c1fc3fc4a61b67"
       ]
     ],
     "README.md": [
@@ -184,11 +187,11 @@
     "build.gradle": [
       [
         "100644",
-        "87afcbbfde125112c5691d2a87db4255ffc9d411"
+        "776d6b6eca31eaa49d009e366c8597eb5cade5e2"
       ],
       [
         "100644",
-        "0fd0469b06cde5a990f15c9b1a408a2f9009eb4b"
+        "18adb29b7e9abe9721d69df1a3123357dd13280d"
       ]
     ],
     "gradle/ci-testkit-maven-central.init.gradle": [
