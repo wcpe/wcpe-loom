@@ -1,0 +1,83 @@
+Subject: fix(kotlin): 按实际声明包核对平台类型别名的上下界
+
+修正显式逻辑包与物理宿主不同造成的迁包误判，按同一份类型实参核对 Java 调用引入的平台类型上下界。
+
+Origin: vendor, wcpe-loom
+Forwarded: no
+Patch-Name: kotlin-platform-alias
+---
+diff --git a/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinCallableDeclarations.kt b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinCallableDeclarations.kt
+index 8a20698c..e9958ea3 100644
+--- a/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinCallableDeclarations.kt
++++ b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinCallableDeclarations.kt
+@@ -190,7 +190,13 @@ internal class KotlinCallableDeclarations : TinyRemapper.AnalyzeVisitorProvider
+         val pkg = name.substringBeforeLast('/', "")
+         val simple = name.substringAfterLast('/')
+         val hosts = fileOwners[pkg] ?: return name
+-        if (hosts.none { environment.remapper.mapType(it).substringBeforeLast('/', "") != pkg }) return name
++        // pn 是逻辑声明包。宿主原本就在不同物理包中时，不能据此断定发生了迁包。
++        if (hosts.none { host ->
++                val original = host.substringBeforeLast('/', "")
++                environment.remapper.mapType(host).substringBeforeLast('/', "") != original &&
++                    source(environment, host)?.targetPackage(environment.remapper.mapType(host)) != pkg
++            }
++        ) return name
+         val use = source(environment, caller)
+         val visible = mutableSetOf<String>()
+         val inputs = mutableSetOf<String>()
+@@ -386,11 +392,19 @@ internal class KotlinAliasReference(
+         val parameter = template.classifier as? KmClassifier.TypeParameter
+         val bound = parameter?.let { arguments[it.id] }
+         if (bound != null) return matchesType(bound.type, actual, emptyMap(), nullable || template.isNullable)
++        val upper = actual.flexibleTypeUpperBound
++        val boundsMatch = if (template.flexibleTypeUpperBound == null && upper?.typeFlexibilityId == "kotlin.jvm.PlatformType") {
++            // Java 调用在使用点引入平台类型时，上下界仍必须是同一别名的合法实参展开。
++            upper.type.flexibleTypeUpperBound == null &&
++                matchesType(template, upper.type, arguments, upper.type.isNullable)
++        } else {
++            matchesType(template.flexibleTypeUpperBound?.type, upper?.type, arguments)
++        }
+         if (template.classifier != actual.classifier || (nullable || template.isNullable) != actual.isNullable ||
+             template.isSuspend != actual.isSuspend || template.isDefinitelyNonNull != actual.isDefinitelyNonNull ||
+             template.arguments.size != actual.arguments.size ||
+             !matchesType(template.outerType, actual.outerType, arguments) ||
+-            !matchesType(template.flexibleTypeUpperBound?.type, actual.flexibleTypeUpperBound?.type, arguments)
++            !boundsMatch
+         ) {
+             return false
+         }
+diff --git a/src/test/kotlin/net/fabricmc/loom/test/unit/KotlinDeclarationNamesTest.kt b/src/test/kotlin/net/fabricmc/loom/test/unit/KotlinDeclarationNamesTest.kt
+index d86be706..30e34489 100644
+--- a/src/test/kotlin/net/fabricmc/loom/test/unit/KotlinDeclarationNamesTest.kt
++++ b/src/test/kotlin/net/fabricmc/loom/test/unit/KotlinDeclarationNamesTest.kt
+@@ -47,6 +47,7 @@ import kotlin.metadata.ClassKind
+ import kotlin.metadata.KmClass
+ import kotlin.metadata.KmClassifier
+ import kotlin.metadata.KmEnumEntry
++import kotlin.metadata.KmFlexibleTypeUpperBound
+ import kotlin.metadata.KmFunction
+ import kotlin.metadata.KmPackage
+ import kotlin.metadata.KmType
+@@ -54,6 +55,7 @@ import kotlin.metadata.KmTypeAlias
+ import kotlin.metadata.KmTypeParameter
+ import kotlin.metadata.KmTypeProjection
+ import kotlin.metadata.KmVariance
++import kotlin.metadata.isNullable
+ import kotlin.metadata.Visibility
+ import kotlin.metadata.jvm.JvmMetadataVersion
+ import kotlin.metadata.jvm.KotlinClassMetadata
+@@ -132,6 +134,14 @@ class KotlinDeclarationNamesTest {
+         assertTrue(KotlinAliasReference("old/Boxes", use, box(integer())).matches(definition))
+         val text = KmType().apply { classifier = KmClassifier.Class("kotlin/String") }
+         assertFalse(KotlinAliasReference("old/Boxes", use, box(text)).matches(definition))
++        fun platform(element: KmType) = box(integer()).apply {
++            flexibleTypeUpperBound = KmFlexibleTypeUpperBound(
++                box(element).apply { isNullable = true },
++                "kotlin.jvm.PlatformType",
++            )
++        }
++        assertTrue(KotlinAliasReference("old/Boxes", use, platform(integer())).matches(definition))
++        assertFalse(KotlinAliasReference("old/Boxes", use, platform(text)).matches(definition))
+     }
+ 
+     @Test

@@ -159,3 +159,4 @@
 0159-ide-reuse-source-resolution.patch
 0160-neutral-loom-diagnostics.patch
 0161-kotlin-member-remapping.patch
+0162-kotlin-platform-alias.patch
