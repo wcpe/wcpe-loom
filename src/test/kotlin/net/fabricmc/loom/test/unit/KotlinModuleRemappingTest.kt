@@ -73,36 +73,43 @@ class KotlinModuleRemappingTest {
     @Test
     fun `显式逻辑包中单文件宿主排在异包多文件部件之前仍保留逐行门面号`() {
         val pkg = KmPackage()
-        val input = KmModule().apply {
-            packageParts["api"] = KmPackageParts(mutableListOf("old/A"), linkedMapOf("old/P" to "old/F"))
-        }
+        val input =
+            KmModule().apply {
+                packageParts["api"] = KmPackageParts(mutableListOf("old/A"), linkedMapOf("old/P" to "old/F"))
+            }
         val before = KotlinModuleMetadata(input, version).write()
         writeClass(directory, "old/A", KotlinClassMetadata.FileFacade(pkg, version, 0).write(), "api")
         writeClass(directory, "old/P", KotlinClassMetadata.MultiFileClassPart(pkg, "old/F", version, 0).write(), "api")
         writeClass(directory, "old/F", KotlinClassMetadata.MultiFileClassFacade(listOf("old/P"), version, 0).write(), "api")
-        val mapped = KotlinModuleResourceRemapper(directory).remapModule(
-            before,
-            object : Remapper(Opcodes.ASM9) {
-                override fun map(internalName: String): String =
-                    when (internalName) {
-                        "old/A" -> "a/A"
-                        "old/P" -> "z/P"
-                        "old/F" -> "z/F"
-                        else -> internalName
-                    }
-            },
-        )
-        val actual = KotlinModuleMetadata.read(mapped).kmModule.packageParts.getValue("api")
+        val mapped =
+            KotlinModuleResourceRemapper(directory).remapModule(
+                before,
+                object : Remapper(Opcodes.ASM9) {
+                    override fun map(internalName: String): String =
+                        when (internalName) {
+                            "old/A" -> "a/A"
+                            "old/P" -> "z/P"
+                            "old/F" -> "z/F"
+                            else -> internalName
+                        }
+                },
+            )
+        val actual =
+            KotlinModuleMetadata
+                .read(mapped)
+                .kmModule.packageParts
+                .getValue("api")
         assertEquals(listOf("a/A"), actual.fileFacades)
         assertEquals(mapOf("z/P" to "z/F"), actual.multiFileClassParts)
     }
 
     @Test
     fun `拆包按实际宿主分别交付完整模块并拒绝跨侧门面`() {
-        val module = KmModule().apply {
-            packageParts["api"] =
-                KmPackageParts(mutableListOf("api/A", "api/B"), linkedMapOf("api/P" to "api/F"))
-        }
+        val module =
+            KmModule().apply {
+                packageParts["api"] =
+                    KmPackageParts(mutableListOf("api/A", "api/B"), linkedMapOf("api/P" to "api/F"))
+            }
         val bytes = KotlinModuleMetadata(module, version).write()
         val common = directory.resolve("common.jar")
         val client = directory.resolve("client.jar")
@@ -112,12 +119,14 @@ class KotlinModuleRemappingTest {
         writeClass(directory, "api/B", file)
         writeClass(directory, "api/P", KotlinClassMetadata.MultiFileClassPart(KmPackage(), "api/F", version, 0).write())
         writeClass(directory, "api/F", KotlinClassMetadata.MultiFileClassFacade(listOf("api/P"), version, 0).write())
+
         fun split(entries: String) {
-            val manifest = Manifest().apply {
-                mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
-                mainAttributes.putValue(Constants.Manifest.SPLIT_ENV, "true")
-                mainAttributes.putValue(Constants.Manifest.CLIENT_ENTRIES, entries)
-            }
+            val manifest =
+                Manifest().apply {
+                    mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
+                    mainAttributes.putValue(Constants.Manifest.SPLIT_ENV, "true")
+                    mainAttributes.putValue(Constants.Manifest.CLIENT_ENTRIES, entries)
+                }
             JarOutputStream(Files.newOutputStream(source), manifest).use { jar ->
                 for (name in listOf("api/A", "api/B", "api/P", "api/F")) {
                     jar.putNextEntry(ZipEntry("$name.class"))
@@ -130,10 +139,15 @@ class KotlinModuleRemappingTest {
             }
             JarSplitter(source).split(common, client)
         }
-        fun actual(file: Path) = ZipFile(file.toFile()).use { zip ->
-            val data = zip.getInputStream(requireNotNull(zip.getEntry(modulePath))).use { it.readBytes() }
-            KotlinModuleMetadata.read(data).kmModule.packageParts.getValue("api")
-        }
+
+        fun actual(file: Path) =
+            ZipFile(file.toFile()).use { zip ->
+                val data = zip.getInputStream(requireNotNull(zip.getEntry(modulePath))).use { it.readBytes() }
+                KotlinModuleMetadata
+                    .read(data)
+                    .kmModule.packageParts
+                    .getValue("api")
+            }
         split("api/B.class;api/P.class;api/F.class")
         assertEquals(listOf("api/A"), actual(common).fileFacades)
         assertEquals(emptyMap<String, String>(), actual(common).multiFileClassParts)
@@ -150,18 +164,22 @@ class KotlinModuleRemappingTest {
         Files.createDirectories(service.parent)
         Files.writeString(service, "# impl.Old\n  impl.Old  # impl.Old\n")
         val selection = "impl/Old.class;META-INF/services/api.Reader;pack.json"
-        val manifest = Manifest().apply {
-            mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
-            mainAttributes.putValue(Constants.Manifest.CLIENT_ENTRIES, selection)
-        }
+        val manifest =
+            Manifest().apply {
+                mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
+                mainAttributes.putValue(Constants.Manifest.CLIENT_ENTRIES, selection)
+            }
         Files.newOutputStream(source.resolve(Constants.Manifest.PATH)).use { manifest.write(it) }
         writeClass(source, "impl/Old", KotlinClassMetadata.FileFacade(KmPackage(), version, 0).write())
         for (mode in listOf(NonClassCopyMode.UNCHANGED, NonClassCopyMode.FIX_META_INF)) {
             val output = Files.createDirectories(directory.resolve(mode.name))
-            val tiny = TinyRemapper.newRemapper().withMappings {
-                it.acceptClass("api/Reader", "api/R")
-                it.acceptClass("impl/Old", "impl/New")
-            }.build()
+            val tiny =
+                TinyRemapper
+                    .newRemapper()
+                    .withMappings {
+                        it.acceptClass("api/Reader", "api/R")
+                        it.acceptClass("impl/Old", "impl/New")
+                    }.build()
             try {
                 tiny.readInputs(source)
                 OutputConsumerPath.Builder(output).build().use {
@@ -263,6 +281,7 @@ class KotlinModuleRemappingTest {
             }
         val bytes = KotlinModuleMetadata(module, version).write()
         val resources = KotlinModuleResourceRemapper(directory)
+
         fun map(names: Map<String, String>): ByteArray =
             resources.remapModule(
                 bytes,

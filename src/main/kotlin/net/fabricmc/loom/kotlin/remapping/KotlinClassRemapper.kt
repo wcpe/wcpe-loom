@@ -102,6 +102,7 @@ class KotlinClassRemapper(
         clazz.properties.replaceAll(this::remap)
         clazz.typeAliases.replaceAll(this::remap)
         clazz.constructors.replaceAll(this::remap)
+
         // Kotlin 保存短名，和 JVM InnerClasses 的 inner_name 必须使用相同映射。
         fun inner(short: String): String = remapper.mapInnerClassName("$owner\$$short", owner, short)
         clazz.nestedClasses.replaceAll(::inner)
@@ -276,16 +277,31 @@ class KotlinClassRemapper(
 
     private fun remapArgument(argument: KmAnnotationArgument): KmAnnotationArgument =
         when (argument) {
-            is KmAnnotationArgument.KClassValue -> argument.copy(className = remap(argument.className))
-            is KmAnnotationArgument.ArrayKClassValue -> argument.copy(className = remap(argument.className))
-            is KmAnnotationArgument.AnnotationValue -> argument.copy(annotation = remap(argument.annotation))
-            is KmAnnotationArgument.ArrayValue -> argument.copy(elements = argument.elements.map(::remapArgument))
+            is KmAnnotationArgument.KClassValue -> {
+                argument.copy(className = remap(argument.className))
+            }
+
+            is KmAnnotationArgument.ArrayKClassValue -> {
+                argument.copy(className = remap(argument.className))
+            }
+
+            is KmAnnotationArgument.AnnotationValue -> {
+                argument.copy(annotation = remap(argument.annotation))
+            }
+
+            is KmAnnotationArgument.ArrayValue -> {
+                argument.copy(elements = argument.elements.map(::remapArgument))
+            }
+
             is KmAnnotationArgument.EnumValue -> {
                 val enumOwner = argument.enumClassName.toJvmInternalName().replace('.', '$')
                 val entry = remapper.mapFieldName(enumOwner, argument.enumEntryName, "L$enumOwner;")
                 KmAnnotationArgument.EnumValue(remap(argument.enumClassName), entry)
             }
-            is KmAnnotationArgument.LiteralValue<*> -> argument
+
+            is KmAnnotationArgument.LiteralValue<*> -> {
+                argument
+            }
         }
 
     private fun remap(signature: JvmMethodSignature): JvmMethodSignature {

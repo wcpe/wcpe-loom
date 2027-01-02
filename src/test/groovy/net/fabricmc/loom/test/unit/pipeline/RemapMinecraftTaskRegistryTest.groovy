@@ -241,7 +241,9 @@ class RemapMinecraftTaskRegistryTest extends Specification {
 		def primary = claimBatch(rootProject, [rootOutput], context, "remapFirst")
 		def another = claimBatch(subProject, [subOutput], context, "remapSecond")
 		def next = claimBatch(rootProject, [variantOutput], context, "remapVariant")
-		def repeated = claimBatch(rootProject, [output(options(rootProject, [input], context))], context, "remapRepeated")
+		def repeated = claimBatch(rootProject, [
+			output(options(rootProject, [input], context))
+		], context, "remapRepeated")
 
 		then:
 		primary[rootOutput].taskPath() == ":remapFirst"

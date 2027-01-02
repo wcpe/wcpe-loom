@@ -104,7 +104,7 @@ internal class KotlinCallableReferences(
             val flags =
                 when {
                     instruction.desc.endsWith("${NAMES}I)V") -> 1
-                    instruction.desc.endsWith("${NAMES})V") -> 0
+                    instruction.desc.endsWith("$NAMES)V") -> 0
                     else -> continue
                 }
             val arguments = analysis.value
@@ -276,20 +276,33 @@ internal class KotlinCallableReferences(
                 val source = pending.removeFirst()
                 if (!seen.add(source)) continue
                 when {
-                    source is VarInsnNode && source.opcode == Opcodes.ALOAD -> follow(frame(source).getLocal(source.`var`))
-                    source.opcode == Opcodes.ASTORE || source.opcode == Opcodes.CHECKCAST || source.opcode == Opcodes.DUP ->
+                    source is VarInsnNode && source.opcode == Opcodes.ALOAD -> {
+                        follow(frame(source).getLocal(source.`var`))
+                    }
+
+                    source.opcode == Opcodes.ASTORE || source.opcode == Opcodes.CHECKCAST || source.opcode == Opcodes.DUP -> {
                         follow(frame(source).let { it.getStack(it.stackSize - 1) })
-                    source is LdcInsnNode ->
+                    }
+
+                    source is LdcInsnNode -> {
                         results.add(if (owner) (source.cst as? Type)?.internalName else source.cst as? String)
+                    }
+
                     owner && source is FieldInsnNode && source.opcode == Opcodes.GETSTATIC &&
-                        source.name == "TYPE" && source.desc == "Ljava/lang/Class;" -> results.add(source.owner)
+                        source.name == "TYPE" && source.desc == "Ljava/lang/Class;" -> {
+                        results.add(source.owner)
+                    }
+
                     owner && source is MethodInsnNode && source.opcode == Opcodes.INVOKESTATIC &&
                         source.owner == INTERNAL + "Reflection" && source.name in ownerFactories -> {
                         val args = Type.getArgumentTypes(source.desc)
                         require(args.firstOrNull()?.descriptor == "Ljava/lang/Class;") { "Kotlin 引用宿主包装参数不完整：$label" }
                         follow(frame(source).let { it.getStack(it.stackSize - args.size) })
                     }
-                    else -> results.add(null)
+
+                    else -> {
+                        results.add(null)
+                    }
                 }
             }
             require(results.size == 1) { "Kotlin 引用来源不唯一：$label -> $results" }
@@ -314,8 +327,11 @@ internal class KotlinCallableReferences(
             var cursor = load.next
             while (cursor != null && cursor !== consumer) {
                 if (cursor is LabelNode || cursor.opcode in Opcodes.DUP..Opcodes.SWAP ||
-                    cursor.opcode in Opcodes.IFEQ..Opcodes.LOOKUPSWITCH || cursor.opcode == Opcodes.IFNULL || cursor.opcode == Opcodes.IFNONNULL
-                ) return null
+                    cursor.opcode in Opcodes.IFEQ..Opcodes.LOOKUPSWITCH || cursor.opcode == Opcodes.IFNULL ||
+                    cursor.opcode == Opcodes.IFNONNULL
+                ) {
+                    return null
+                }
                 cursor = cursor.next
             }
             return if (cursor === consumer) load else null

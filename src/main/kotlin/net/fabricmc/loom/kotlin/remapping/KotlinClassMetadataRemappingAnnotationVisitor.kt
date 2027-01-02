@@ -102,7 +102,9 @@ class KotlinClassMetadataRemappingAnnotationVisitor(
                     )
                 }
 
-                is KotlinClassMetadata.Unknown -> return accept(next)
+                is KotlinClassMetadata.Unknown -> {
+                    return accept(next)
+                }
             }.write()
         writeClassHeader(remapped)
         validateKotlinClassHeader(remapped, header)

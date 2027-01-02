@@ -411,9 +411,11 @@ public class ModConfigurationRemapper {
 		identity.put("runtimeMojang", Boolean.toString(extension.isForgeLike() && extension.getForgeProvider().usesMojangAtRuntime()));
 		identity.put("knownIndyBsms", LoomGradlePlugin.GSON.toJson(knownIndyBsms.stream().sorted().toList()));
 		identity.put("kotlinVersion", kotlinVersion);
+
 		if (!kotlinVersion.isEmpty()) {
 			identity.put("kotlinMetadataReaderMinimum", KotlinClasspathService.MINIMUM_READER_VERSION);
 		}
+
 		return Map.copyOf(identity);
 	}
 

@@ -134,31 +134,52 @@ class KotlinMemberRemappingTest {
     @Test
     @OptIn(ExperimentalContextParameters::class)
     fun `隔离读取器同时保留旧版上下文接收者和新版上下文参数的类型`() {
-        val mapper = object : Remapper(Opcodes.ASM9) {
-            override fun map(internalName: String) = internalName.replace("api/", "mapped/")
-        }
+        val mapper =
+            object : Remapper(Opcodes.ASM9) {
+                override fun map(internalName: String) = internalName.replace("api/", "mapped/")
+            }
         for (version in listOf(JvmMetadataVersion(2, 1, 0), JvmMetadataVersion(2, 3, 0))) {
-            fun argument() = KmValueParameter("input").apply {
-                type = KmType().apply { classifier = KmClassifier.Class("api/Input") }
-            }
-            val pkg = KmPackage().apply {
-                functions.add(KmFunction("read").apply {
-                    returnType = KmType().apply { classifier = KmClassifier.Class("kotlin/Int") }
-                    contextParameters.add(argument())
-                })
-                properties.add(KmProperty("current").apply {
-                    returnType = KmType().apply { classifier = KmClassifier.Class("kotlin/Int") }
-                    contextParameters.add(argument())
-                })
-            }
+            fun argument() =
+                KmValueParameter("input").apply {
+                    type = KmType().apply { classifier = KmClassifier.Class("api/Input") }
+                }
+            val pkg =
+                KmPackage().apply {
+                    functions.add(
+                        KmFunction("read").apply {
+                            returnType = KmType().apply { classifier = KmClassifier.Class("kotlin/Int") }
+                            contextParameters.add(argument())
+                        },
+                    )
+                    properties.add(
+                        KmProperty("current").apply {
+                            returnType = KmType().apply { classifier = KmClassifier.Class("kotlin/Int") }
+                            contextParameters.add(argument())
+                        },
+                    )
+                }
             val source = KotlinClassMetadata.FileFacade(pkg, version, 0).write()
             val original = KotlinClassMetadata.readStrict(source) as KotlinClassMetadata.FileFacade
             KotlinClassRemapper(mapper).remap(original.kmPackage)
             val result = KotlinClassMetadata.readStrict(original.write()) as KotlinClassMetadata.FileFacade
             assertEquals(version, result.version)
             val expected = KmClassifier.Class("mapped/Input")
-            assertEquals(expected, result.kmPackage.functions.single().contextParameters.single().type.classifier)
-            assertEquals(expected, result.kmPackage.properties.single().contextParameters.single().type.classifier)
+            assertEquals(
+                expected,
+                result.kmPackage.functions
+                    .single()
+                    .contextParameters
+                    .single()
+                    .type.classifier,
+            )
+            assertEquals(
+                expected,
+                result.kmPackage.properties
+                    .single()
+                    .contextParameters
+                    .single()
+                    .type.classifier,
+            )
         }
     }
 
@@ -166,6 +187,7 @@ class KotlinMemberRemappingTest {
     @OptIn(ExperimentalContextReceivers::class, ExperimentalContracts::class, ExperimentalAnnotationsInMetadata::class)
     fun `类上下文与契约递归类型以及注解参数使用真实映射`() {
         fun input() = KmType().apply { classifier = KmClassifier.Class("api/Input") }
+
         fun condition() = KmEffectExpression().apply { isInstanceType = input() }
         val nested =
             KmAnnotationArgument.AnnotationValue(
@@ -218,9 +240,24 @@ class KotlinMemberRemappingTest {
         KotlinClassRemapper(mapper).remap(declaration)
         val mapped = KmClassifier.Class("mapped/Input")
         assertEquals(mapped, declaration.contextReceiverTypes.single().classifier)
-        assertEquals(mapped, effect.constructorArguments.single().isInstanceType?.classifier)
+        assertEquals(
+            mapped,
+            effect.constructorArguments
+                .single()
+                .isInstanceType
+                ?.classifier,
+        )
         assertEquals(mapped, effect.conclusion?.isInstanceType?.classifier)
-        assertEquals(mapped, effect.conclusion?.andArguments?.single()?.orArguments?.single()?.isInstanceType?.classifier)
+        assertEquals(
+            mapped,
+            effect.conclusion
+                ?.andArguments
+                ?.single()
+                ?.orArguments
+                ?.single()
+                ?.isInstanceType
+                ?.classifier,
+        )
         val annotation = declaration.annotations.single()
         assertEquals("mapped/Wrapper", annotation.className)
         val arguments = (annotation.arguments.getValue("items") as KmAnnotationArgument.ArrayValue).elements
@@ -282,18 +319,34 @@ class KotlinMemberRemappingTest {
         val current = parsed.kmClass.properties.single { it.name == "current" }
         assertEquals("method_2", current.getterSignature?.name)
         assertEquals("method_3", current.setterSignature?.name)
-        assertEquals("slot", parsed.kmClass.properties.single { it.name == "slot" }.fieldSignature?.name)
+        assertEquals(
+            "slot",
+            parsed.kmClass.properties
+                .single { it.name == "slot" }
+                .fieldSignature
+                ?.name,
+        )
         val anonymous = output.getValue("$listener\$reload\$1")
         assertEquals("method_1", anonymous.outerMethod)
         assertEquals(mapped, anonymous.outerMethodDesc)
         val reference = output.getValue("$listener\$binding\$1")
-        val constants = reference.methods.single { it.name == "<init>" }.instructions.filterIsInstance<LdcInsnNode>()
+        val constants =
+            reference.methods
+                .single { it.name == "<init>" }
+                .instructions
+                .filterIsInstance<LdcInsnNode>()
         assertTrue(constants.any { it.cst == "method_1$mapped" })
         assertEquals(listOf(method.name, "method_1$mapped"), constants.mapNotNull { it.cst as? String })
         assertTrue(output.getValue(storage).fields.any { it.name == "field_42" && it.desc == "I" })
         val companion = output.getValue("$storage\$Companion").visibleAnnotations.single { it.desc == "Lkotlin/Metadata;" }
         val companionMetadata = KotlinClassMetadata.readStrict(companion.header()) as KotlinClassMetadata.Class
-        assertEquals("field_42", companionMetadata.kmClass.properties.single { it.name == "count" }.fieldSignature?.name)
+        assertEquals(
+            "field_42",
+            companionMetadata.kmClass.properties
+                .single { it.name == "count" }
+                .fieldSignature
+                ?.name,
+        )
     }
 
     @Test
@@ -326,7 +379,13 @@ class KotlinMemberRemappingTest {
                 method.visitLdcInsn(name)
                 method.visitLdcInsn(signature)
                 method.visitInsn(Opcodes.ICONST_0)
-                method.visitMethodInsn(Opcodes.INVOKESPECIAL, type, "<init>", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V", false)
+                method.visitMethodInsn(
+                    Opcodes.INVOKESPECIAL,
+                    type,
+                    "<init>",
+                    "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V",
+                    false,
+                )
                 method.visitInsn(Opcodes.ARETURN)
                 method.visitMaxs(6, 0)
                 method.visitEnd()
@@ -349,15 +408,17 @@ class KotlinMemberRemappingTest {
         val owner = "net/fabricmc/loom/test/unit/LocalOwner"
         val raw = requireNotNull(javaClass.classLoader.getResourceAsStream("$owner.class")).use { it.readBytes() }
         val other =
-            ClassWriter(0).apply {
-                visit(Opcodes.V17, Opcodes.ACC_PUBLIC, owner, null, "java/lang/Object", null)
-                visitEnd()
-            }.toByteArray()
+            ClassWriter(0)
+                .apply {
+                    visit(Opcodes.V17, Opcodes.ACC_PUBLIC, owner, null, "java/lang/Object", null)
+                    visitEnd()
+                }.toByteArray()
         val remapper = TinyRemapper.newRemapper().build()
         try {
             val environment = remapper.environment
             for (order in listOf(listOf(raw, other), listOf(other, raw))) {
                 val declarations = KotlinCallableDeclarations()
+
                 fun analyze(
                     bytes: ByteArray,
                     input: Boolean,
@@ -414,7 +475,14 @@ class KotlinMemberRemappingTest {
                 visitEnd()
             }
             if (owner == facade) {
-                writer.visitField(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, field.name, field.descriptor, null, 42).visitEnd()
+                writer
+                    .visitField(
+                        Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL,
+                        field.name,
+                        field.descriptor,
+                        null,
+                        42,
+                    ).visitEnd()
             }
             writer.visitEnd()
             return Files.write(project.resolve(owner.substringAfterLast('/') + ".class"), writer.toByteArray())
@@ -436,11 +504,14 @@ class KotlinMemberRemappingTest {
             remapper.apply { name, bytes -> output[name] = ClassNode().also { ClassReader(bytes).accept(it, 0) } }
             val declarations = KotlinCallableDeclarations()
             val environment = remapper.environment
+
             fun analyze(
                 name: String,
                 path: Path,
             ) {
-                ClassReader(Files.readAllBytes(path)).accept(declarations.insertAnalyzeVisitor(true, environment.mrjVersion, name, null, null), 0)
+                ClassReader(
+                    Files.readAllBytes(path),
+                ).accept(declarations.insertAnalyzeVisitor(true, environment.mrjVersion, name, null, null), 0)
             }
             analyze(part, partFile)
             assertThrows(IllegalArgumentException::class.java) { declarations.fieldOwner(environment, part, field) }
@@ -460,11 +531,21 @@ class KotlinMemberRemappingTest {
             method.visitMaxs(6, 0)
             method.visitEnd()
             references.remapConstructors(part, method)
-            assertEquals(listOf("count", "getField_42()I"), method.instructions.filterIsInstance<LdcInsnNode>().mapNotNull { it.cst as? String })
+            assertEquals(
+                listOf("count", "getField_42()I"),
+                method.instructions.filterIsInstance<LdcInsnNode>().mapNotNull { it.cst as? String },
+            )
         } finally {
             remapper.finish()
         }
-        assertEquals("field_42", output.getValue("mapped/Api").fields.single().name)
+        assertEquals(
+            "field_42",
+            output
+                .getValue("mapped/Api")
+                .fields
+                .single()
+                .name,
+        )
         val annotation = output.getValue(part).visibleAnnotations.single { it.desc == "Lkotlin/Metadata;" }
         val parsed = KotlinClassMetadata.readStrict(annotation.header()) as KotlinClassMetadata.MultiFileClassPart
         assertEquals("mapped/Api", parsed.facadeClassName)
@@ -488,11 +569,12 @@ class KotlinMemberRemappingTest {
             body: ClassWriter.() -> Unit = {},
         ): Path {
             val bytes =
-                ClassWriter(0).apply {
-                    visit(Opcodes.V17, Opcodes.ACC_PUBLIC, owner, null, superName, null)
-                    body()
-                    visitEnd()
-                }.toByteArray()
+                ClassWriter(0)
+                    .apply {
+                        visit(Opcodes.V17, Opcodes.ACC_PUBLIC, owner, null, superName, null)
+                        body()
+                        visitEnd()
+                    }.toByteArray()
             return Files.write(project.resolve(owner.substringAfterLast('/') + ".class"), bytes)
         }
         val base =
@@ -537,6 +619,7 @@ class KotlinMemberRemappingTest {
                     }
                 }
             }
+
         fun accessor(
             type: String,
             field: String,
@@ -550,7 +633,13 @@ class KotlinMemberRemappingTest {
                 visitLdcInsn(field)
                 visitLdcInsn("$getter()I")
                 visitInsn(Opcodes.ICONST_0)
-                visitMethodInsn(Opcodes.INVOKESPECIAL, reference, "<init>", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V", false)
+                visitMethodInsn(
+                    Opcodes.INVOKESPECIAL,
+                    reference,
+                    "<init>",
+                    "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V",
+                    false,
+                )
                 visitInsn(Opcodes.RETURN)
                 visitMaxs(5, 1)
                 visitEnd()
@@ -669,7 +758,13 @@ class KotlinMemberRemappingTest {
             method.visitVarInsn(Opcodes.ALOAD, nameSlot)
             method.visitVarInsn(Opcodes.ALOAD, 3)
             method.visitVarInsn(Opcodes.ILOAD, 1)
-            method.visitMethodInsn(Opcodes.INVOKESPECIAL, type, "<init>", "(ILjava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V", false)
+            method.visitMethodInsn(
+                Opcodes.INVOKESPECIAL,
+                type,
+                "<init>",
+                "(ILjava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V",
+                false,
+            )
             method.visitInsn(Opcodes.POP)
         }
         method.visitVarInsn(Opcodes.ALOAD, 3)
@@ -694,6 +789,7 @@ class KotlinMemberRemappingTest {
                 ) = if (owner == "api/Api" && name == "read" && descriptor == "()I") "method_21" else name
             }
         val type = "kotlin/jvm/internal/FunctionReferenceImpl"
+
         fun factory(initial: String?): MethodNode {
             val body = MethodNode(Opcodes.ACC_STATIC, "make", "(Ljava/lang/String;ZI)Ljava/lang/Object;", null, null)
             body.visitCode()
@@ -832,7 +928,13 @@ class KotlinMemberRemappingTest {
         dynamic.visitMaxs(7, 3)
         dynamic.visitEnd()
         KotlinCallableReferences(remapper).remapConstructors("api/Wrapper", dynamic)
-        assertEquals("read(Lmapped/Input;)I", dynamic.instructions.filterIsInstance<LdcInsnNode>().single().cst)
+        assertEquals(
+            "read(Lmapped/Input;)I",
+            dynamic.instructions
+                .filterIsInstance<LdcInsnNode>()
+                .single()
+                .cst,
+        )
     }
 
     private fun AnnotationNode.header(): Metadata {
@@ -876,7 +978,12 @@ class KotlinMemberRemappingTest {
         method.visitMaxs(6, 1)
         method.visitEnd()
         visitor.visitEnd()
-        val constants = output.methods.single().instructions.filterIsInstance<LdcInsnNode>().map { it.cst }
+        val constants =
+            output.methods
+                .single()
+                .instructions
+                .filterIsInstance<LdcInsnNode>()
+                .map { it.cst }
         assertEquals(listOf("getFoo()I", Type.getObjectType("api/Target"), "foo", "method_4()I"), constants)
     }
 
@@ -942,7 +1049,14 @@ class KotlinMemberRemappingTest {
         owner.visitMaxs(1, 1)
         owner.visitEnd()
         visitor.visitEnd()
-        val constants = output.methods.associate { it.name to it.instructions.filterIsInstance<LdcInsnNode>().single().cst }
+        val constants =
+            output.methods.associate {
+                it.name to
+                    it.instructions
+                        .filterIsInstance<LdcInsnNode>()
+                        .single()
+                        .cst
+            }
         assertEquals("method_9()V", constants.getValue("getSignature"))
         assertEquals("method_9", constants.getValue("getName"))
     }

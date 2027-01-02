@@ -41,7 +41,8 @@ import com.google.protobuf.WireFormat;
 import org.jspecify.annotations.Nullable;
 
 /**
- * 按 jvm_module.proto 的位置关系处理 JVM 文件索引。拆分还会在非 Kotlin 工程中执行，
+ * 按 jvm_module.proto 的位置关系处理 JVM 文件索引.
+ * 拆分还会在非 Kotlin 工程中执行，
  * 因此这里仅依赖 protobuf。版本头、严格标志、注解和其他模块字段保留原始字节。
  */
 public final class KotlinModuleIndex {
@@ -241,7 +242,7 @@ public final class KotlinModuleIndex {
 		return new Part(logical, prefix + name, id == 0 ? null : prefix + facades.get(id - 1));
 	}
 
-	/** 同一逻辑包内分别写两组 JVM 宿主；单文件的门面号为零，不得使后续行左移。 */
+	/** 同一逻辑包内分别写两组 JVM 宿主，单文件的门面号为零，不得使后续行左移. */
 	public byte[] write(List<Part> selected) throws IOException {
 		final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
 		bytes.write(metadata);

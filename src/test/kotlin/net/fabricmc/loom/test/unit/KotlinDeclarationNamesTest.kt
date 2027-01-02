@@ -55,8 +55,8 @@ import kotlin.metadata.KmTypeAlias
 import kotlin.metadata.KmTypeParameter
 import kotlin.metadata.KmTypeProjection
 import kotlin.metadata.KmVariance
-import kotlin.metadata.isNullable
 import kotlin.metadata.Visibility
+import kotlin.metadata.isNullable
 import kotlin.metadata.jvm.JvmMetadataVersion
 import kotlin.metadata.jvm.KotlinClassMetadata
 import kotlin.metadata.kind
@@ -108,7 +108,10 @@ class KotlinDeclarationNamesTest {
             ClassReader(output.getValue("use/ReaderKt")).accept(node, 0)
             val header = requireNotNull(node.visibleAnnotations.single().readKotlinHeader())
             val result = KotlinClassMetadata.readStrict(header) as KotlinClassMetadata.FileFacade
-            val type = result.kmPackage.functions.single().returnType
+            val type =
+                result.kmPackage.functions
+                    .single()
+                    .returnType
             assertEquals(integer().classifier, type.classifier)
             assertEquals(KmClassifier.TypeAlias(if (explicit) "old/Size" else "new/Size"), type.abbreviatedType?.classifier)
         }
@@ -134,12 +137,15 @@ class KotlinDeclarationNamesTest {
         assertTrue(KotlinAliasReference("old/Boxes", use, box(integer())).matches(definition))
         val text = KmType().apply { classifier = KmClassifier.Class("kotlin/String") }
         assertFalse(KotlinAliasReference("old/Boxes", use, box(text)).matches(definition))
-        fun platform(element: KmType) = box(integer()).apply {
-            flexibleTypeUpperBound = KmFlexibleTypeUpperBound(
-                box(element).apply { isNullable = true },
-                "kotlin.jvm.PlatformType",
-            )
-        }
+
+        fun platform(element: KmType) =
+            box(integer()).apply {
+                flexibleTypeUpperBound =
+                    KmFlexibleTypeUpperBound(
+                        box(element).apply { isNullable = true },
+                        "kotlin.jvm.PlatformType",
+                    )
+            }
         assertTrue(KotlinAliasReference("old/Boxes", use, platform(integer())).matches(definition))
         assertFalse(KotlinAliasReference("old/Boxes", use, platform(text)).matches(definition))
     }
@@ -171,7 +177,13 @@ class KotlinDeclarationNamesTest {
         KotlinClassRemapper(mapper).remap(owner)
         assertEquals(listOf("N", "K"), owner.nestedClasses)
         assertEquals("K", owner.companionObject)
-        assertEquals(KmClassifier.TypeAlias("m/C.N.Alias"), owner.functions.single().returnType.abbreviatedType?.classifier)
+        assertEquals(
+            KmClassifier.TypeAlias("m/C.N.Alias"),
+            owner.functions
+                .single()
+                .returnType.abbreviatedType
+                ?.classifier,
+        )
     }
 
     @Test

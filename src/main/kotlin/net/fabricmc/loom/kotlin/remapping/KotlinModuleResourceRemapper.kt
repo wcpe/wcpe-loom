@@ -76,6 +76,7 @@ internal class KotlinModuleResourceRemapper(
             "Kotlin 模块原始索引与声明不一致"
         }
         val sourceNames = mutableMapOf<String, String>()
+
         fun mapped(name: String): String {
             val result = mapper.mapType(name)
             val previous = sourceNames.putIfAbsent(result, name)
@@ -86,7 +87,7 @@ internal class KotlinModuleResourceRemapper(
             before.map { part ->
                 val owner = mapped(part.owner)
                 val facade = part.facade?.let(::mapped)
-                require(facade == null || facade.jvmPackage() == owner.jvmPackage() && facade != owner) {
+                require(facade == null || (facade.jvmPackage() == owner.jvmPackage() && facade != owner)) {
                     "Kotlin 多文件部件与门面重映射后无法在同一个 JVM 包中表示：$owner -> $facade"
                 }
                 val logical =

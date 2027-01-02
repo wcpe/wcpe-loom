@@ -74,18 +74,32 @@ internal class KotlinCallableDeclarations : TinyRemapper.AnalyzeVisitorProvider 
         // 延迟到查找时报告歧义，避免尚未到达的高优先级输入因分析线程顺序不同而失败。
         fun merge(other: Source): Source =
             when {
-                input != other.input -> if (input) this else other
-                ambiguous || other.ambiguous -> Source(input, null, null, null, true)
-                outer == other.outer && header == other.header ->
+                input != other.input -> {
+                    if (input) this else other
+                }
+
+                ambiguous || other.ambiguous -> {
+                    Source(input, null, null, null, true)
+                }
+
+                outer == other.outer && header == other.header -> {
                     if (file == other.file) this else Source(input, header, outer, null)
-                else -> Source(input, null, null, null, true)
+                }
+
+                else -> {
+                    Source(input, null, null, null, true)
+                }
             }
 
         fun aliasPackage(owner: String): String? =
             when (header?.kind) {
-                KotlinClassMetadata.FILE_FACADE_KIND, KotlinClassMetadata.MULTI_FILE_CLASS_PART_KIND ->
+                KotlinClassMetadata.FILE_FACADE_KIND, KotlinClassMetadata.MULTI_FILE_CLASS_PART_KIND -> {
                     targetPackage(owner)
-                else -> null
+                }
+
+                else -> {
+                    null
+                }
             }
 
         fun targetPackage(owner: String): String =
@@ -196,7 +210,9 @@ internal class KotlinCallableDeclarations : TinyRemapper.AnalyzeVisitorProvider 
                 environment.remapper.mapType(host).substringBeforeLast('/', "") != original &&
                     source(environment, host)?.targetPackage(environment.remapper.mapType(host)) != pkg
             }
-        ) return name
+        ) {
+            return name
+        }
         val use = source(environment, caller)
         val visible = mutableSetOf<String>()
         val inputs = mutableSetOf<String>()
@@ -256,10 +272,19 @@ internal class KotlinCallableDeclarations : TinyRemapper.AnalyzeVisitorProvider 
         owner: String,
     ): List<KmDeclarationContainer> =
         when (val header = source(environment, owner)?.metadata) {
-            is KotlinClassMetadata.Class -> listOf(header.kmClass)
-            is KotlinClassMetadata.FileFacade -> listOf(header.kmPackage)
-            is KotlinClassMetadata.MultiFileClassPart -> listOf(header.kmPackage)
-            is KotlinClassMetadata.MultiFileClassFacade ->
+            is KotlinClassMetadata.Class -> {
+                listOf(header.kmClass)
+            }
+
+            is KotlinClassMetadata.FileFacade -> {
+                listOf(header.kmPackage)
+            }
+
+            is KotlinClassMetadata.MultiFileClassPart -> {
+                listOf(header.kmPackage)
+            }
+
+            is KotlinClassMetadata.MultiFileClassFacade -> {
                 header.partClassNames.map { part ->
                     val declaration = source(environment, part)?.metadata
                     require(declaration is KotlinClassMetadata.MultiFileClassPart && declaration.facadeClassName == owner) {
@@ -267,7 +292,11 @@ internal class KotlinCallableDeclarations : TinyRemapper.AnalyzeVisitorProvider 
                     }
                     declaration.kmPackage
                 }
-            else -> emptyList()
+            }
+
+            else -> {
+                emptyList()
+            }
         }
 
     internal data class FieldTarget(
@@ -292,6 +321,7 @@ internal class KotlinCallableDeclarations : TinyRemapper.AnalyzeVisitorProvider 
             return null
         }
         val descriptor = signature.descriptor.substring(2)
+
         fun backingField(declaring: String) =
             containers(environment, declaring)
                 .flatMap { it.properties }
@@ -311,7 +341,7 @@ internal class KotlinCallableDeclarations : TinyRemapper.AnalyzeVisitorProvider 
                 val host = fieldOwner(environment, owner, requireNotNull(property.fieldSignature))
                 environment.getField(host, fieldName, descriptor)
             } ?: return null
-        if (field.desc != descriptor || field.isPrivate && field.owner.name != owner && property == null) return null
+        if (field.desc != descriptor || (field.isPrivate && field.owner.name != owner && property == null)) return null
         if (getter != null) {
             var readsField = false
             var callsGetter = false
@@ -324,6 +354,7 @@ internal class KotlinCallableDeclarations : TinyRemapper.AnalyzeVisitorProvider 
                             val host = environment.getClass(instruction.owner)
                             if (host?.resolveField(instruction.name, descriptor) == field) readsField = true
                         }
+
                         is MethodInsnNode -> {
                             if (instruction.name != signature.name || instruction.desc != signature.descriptor) continue
                             val host = environment.getClass(instruction.owner)
@@ -351,7 +382,12 @@ internal class KotlinCallableDeclarations : TinyRemapper.AnalyzeVisitorProvider 
         signature: JvmMethodSignature,
         property: Boolean,
     ): String? {
-        val declaring = environment.getClass(owner)?.resolveMethod(signature.name, signature.descriptor)?.owner?.name ?: owner
+        val declaring =
+            environment
+                .getClass(owner)
+                ?.resolveMethod(signature.name, signature.descriptor)
+                ?.owner
+                ?.name ?: owner
         val candidates = containers(environment, declaring)
         val names = candidates.flatMap { it.names(signature, property) }.distinct()
         require(names.size <= 1) { "Kotlin 引用对应多个声明：$owner.$signature -> $names" }
@@ -378,7 +414,11 @@ internal class KotlinAliasReference(
     fun matches(alias: KmTypeAlias): Boolean {
         if (alias.typeParameters.size != use.arguments.size) return false
         val actual = expansion ?: return true
-        val arguments = alias.typeParameters.map { it.id }.zip(use.arguments).toMap()
+        val arguments =
+            alias.typeParameters
+                .map { it.id }
+                .zip(use.arguments)
+                .toMap()
         return matchesType(alias.expandedType, actual, arguments, use.isNullable)
     }
 
@@ -393,13 +433,14 @@ internal class KotlinAliasReference(
         val bound = parameter?.let { arguments[it.id] }
         if (bound != null) return matchesType(bound.type, actual, emptyMap(), nullable || template.isNullable)
         val upper = actual.flexibleTypeUpperBound
-        val boundsMatch = if (template.flexibleTypeUpperBound == null && upper?.typeFlexibilityId == "kotlin.jvm.PlatformType") {
-            // Java 调用在使用点引入平台类型时，上下界仍必须是同一别名的合法实参展开。
-            upper.type.flexibleTypeUpperBound == null &&
-                matchesType(template, upper.type, arguments, upper.type.isNullable)
-        } else {
-            matchesType(template.flexibleTypeUpperBound?.type, upper?.type, arguments)
-        }
+        val boundsMatch =
+            if (template.flexibleTypeUpperBound == null && upper?.typeFlexibilityId == "kotlin.jvm.PlatformType") {
+                // Java 调用在使用点引入平台类型时，上下界仍必须是同一别名的合法实参展开。
+                upper.type.flexibleTypeUpperBound == null &&
+                    matchesType(template, upper.type, arguments, upper.type.isNullable)
+            } else {
+                matchesType(template.flexibleTypeUpperBound?.type, upper?.type, arguments)
+            }
         if (template.classifier != actual.classifier || (nullable || template.isNullable) != actual.isNullable ||
             template.isSuspend != actual.isSuspend || template.isDefinitelyNonNull != actual.isDefinitelyNonNull ||
             template.arguments.size != actual.arguments.size ||
