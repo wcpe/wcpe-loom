@@ -1,0 +1,4181 @@
+Subject: fix(kotlin): 按真实声明重映射引用、索引和跨包服务
+
+按 JVM 宿主和实际访问目标区分字段、访问器、动态引用与重载，追踪变量和分支。
+按声明作用域重映射别名、嵌套与枚举名称，保留显式逻辑包和编译器语义。
+按位置编码模块门面编号，拆分时分别校验各侧索引，同步迁移服务文件。
+隔离 Kotlin 读取器及依赖解析上下文，防止不同项目复用错误的重映射结果。
+使用独立 SPI 加载重映射扩展，本地联调快照不参与稳定版本指针发布。
+
+Origin: vendor, wcpe-loom
+Forwarded: no
+Patch-Name: kotlin-member-remapping
+---
+diff --git a/build.gradle b/build.gradle
+--- a/build.gradle
++++ b/build.gradle
+@@ -1,3 +1,5 @@
++import java.util.regex.Pattern
++
+ plugins {
+ 	id 'java'
+ 	id 'maven-publish'
+@@ -35,7 +37,14 @@ def runNumber = ENV.GITHUB_RUN_NUMBER ?: "9999"
+ 
+ def isSnapshot = ENV.PR_NUM != null
+ 
+-if (ENV.RELEASE_VERSION) {
++def localForks = providers.gradleProperty('wcpe.localForks').getOrElse('false')
++if (!(localForks in ['true', 'false'])) throw new GradleException('wcpe.localForks 只能是 true 或 false')
++if (localForks == 'true') {
++	if (ENV.RELEASE_VERSION || isSnapshot || ENV.PUBLISH_LATEST) {
++		throw new GradleException('本地联调不能覆盖发行版本、PR 版本或发布指针')
++	}
++	version = baseVersion + '.27-local-SNAPSHOT'
++} else if (ENV.RELEASE_VERSION) {
+ 	// 发布流程可显式指定版本号（如从 tag 推导的 1.17.3），优先于按运行号推导
+ 	version = ENV.RELEASE_VERSION
+ } else if (!isSnapshot) {
+@@ -196,6 +205,7 @@ dependencies {
+ 	implementation(libs.kotlin.metadata) {
+ 		transitive = false
+ 	}
++	implementation libs.protobuf.java
+ 
+ 	// Kapt integration
+ 	compileOnly libs.kotlin.gradle.plugin
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index ac3e41db..f0bb6515 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -2,6 +2,7 @@
+ kotlin = "2.3.20"
+ asm = "9.10.1"
+ gson = "2.14.0"
++protobuf = "4.33.2"
+ 
+ stitch = "0.6.2"
+ tiny-remapper = "0.14.0"
+@@ -39,6 +40,7 @@ asm-tree = { module = "org.ow2.asm:asm-tree", version.ref = "asm" }
+ asm-util = { module = "org.ow2.asm:asm-util", version.ref = "asm" }
+ 
+ gson = { module = "com.google.code.gson:gson", version.ref = "gson" }
++protobuf-java = { module = "com.google.protobuf:protobuf-java", version.ref = "protobuf" }
+ 
+ fabric-stitch = { module = "net.fabricmc:stitch", version.ref = "stitch" }
+ fabric-tiny-remapper = { module = "net.fabricmc:tiny-remapper", version.ref = "tiny-remapper" }
+diff --git a/src/main/java/net/fabricmc/loom/configuration/mods/JarSplitter.java b/src/main/java/net/fabricmc/loom/configuration/mods/JarSplitter.java
+index 2eeb7ec9..1ef8db4c 100644
+--- a/src/main/java/net/fabricmc/loom/configuration/mods/JarSplitter.java
++++ b/src/main/java/net/fabricmc/loom/configuration/mods/JarSplitter.java
+@@ -37,6 +37,7 @@ import java.util.HashSet;
+ import java.util.Iterator;
+ import java.util.List;
+ import java.util.Objects;
++import java.util.Set;
+ import java.util.jar.Attributes;
+ import java.util.jar.Manifest;
+ import java.util.stream.Stream;
+@@ -46,6 +47,7 @@ import org.jspecify.annotations.Nullable;
+ import net.fabricmc.loom.util.Constants;
+ import net.fabricmc.loom.util.FileSystemUtil;
+ import net.fabricmc.loom.util.cache.AtomicFiles;
++import net.fabricmc.loom.util.kotlin.KotlinModuleIndex;
+ 
+ public class JarSplitter {
+ 	private static final Attributes.Name MANIFEST_SPLIT_ENV_NAME = new Attributes.Name(Constants.Manifest.SPLIT_ENV);
+@@ -149,7 +151,7 @@ public class JarSplitter {
+ 				throw new UnsupportedOperationException("Cannot split jar that has not been built with a split env");
+ 			}
+ 
+-			final List<String> clientEntries = readClientEntries(manifest);
++			final Set<String> clientEntries = new HashSet<>(readClientEntries(manifest));
+ 
+ 			if (clientEntries.isEmpty()) {
+ 				throw new IllegalStateException("Expected to split jar with no client entries");
+@@ -182,6 +184,11 @@ public class JarSplitter {
+ 						continue;
+ 					}
+ 
++					if (relativePath.getNameCount() == 2 && relativePath.startsWith("META-INF") && entryPath.endsWith(".kotlin_module")) {
++						splitModule(entry, entryPath, clientEntries, commonOutput, clientOutput);
++						continue;
++					}
++
+ 					final FileSystemUtil.Delegate target = clientEntries.contains(entryPath) ? clientOutput : commonOutput;
+ 					final Path outputEntry = target.getPath(entryPath);
+ 					final Path outputParent = outputEntry.getParent();
+@@ -215,6 +222,43 @@ public class JarSplitter {
+ 		return true;
+ 	}
+ 
++	/** 模块归属按真实宿主拆分，声明与门面必须都能由单侧独立读取. */
++	private static void splitModule(Path entry, String path, Set<String> clientEntries,
++			FileSystemUtil.Delegate common, FileSystemUtil.Delegate client) throws IOException {
++		final byte[] bytes = Files.readAllBytes(entry);
++		final KotlinModuleIndex index = KotlinModuleIndex.read(bytes);
++		final List<KotlinModuleIndex.Part> commonParts = new ArrayList<>();
++		final List<KotlinModuleIndex.Part> clientParts = new ArrayList<>();
++
++		for (KotlinModuleIndex.Part part : index.parts()) {
++			final boolean onClient = clientClass(entry, part.owner(), clientEntries);
++
++			if (part.facade() != null && onClient != clientClass(entry, part.facade(), clientEntries)) {
++				throw new IOException("Kotlin 多文件部件与门面不能分居两侧：" + path + " " + part);
++			}
++
++			(onClient ? clientParts : commonParts).add(part);
++		}
++
++		if (clientParts.isEmpty() || commonParts.isEmpty()) {
++			final boolean onClient = !clientParts.isEmpty() || index.parts().isEmpty() && clientEntries.contains(path);
++			writeBytes(bytes, (onClient ? client : common).getPath(path));
++		} else {
++			writeBytes(index.write(commonParts), common.getPath(path));
++			writeBytes(index.write(clientParts), client.getPath(path));
++		}
++	}
++
++	private static boolean clientClass(Path entry, String owner, Set<String> clientEntries) throws IOException {
++		final String name = owner + ".class";
++
++		if (!Files.isRegularFile(entry.getFileSystem().getPath("/", name))) {
++			throw new IOException("Kotlin 模块缺少宿主：" + entry + " -> " + owner);
++		}
++
++		return clientEntries.contains(name);
++	}
++
+ 	private byte[] writeWithEnvironment(Manifest in, String value) throws IOException {
+ 		final Manifest manifest = new Manifest(in);
+ 		final Attributes attributes = manifest.getMainAttributes();
+diff --git a/src/main/java/net/fabricmc/loom/configuration/mods/ModConfigurationRemapper.java b/src/main/java/net/fabricmc/loom/configuration/mods/ModConfigurationRemapper.java
+index ed97e07a..b6ab8b3c 100644
+--- a/src/main/java/net/fabricmc/loom/configuration/mods/ModConfigurationRemapper.java
++++ b/src/main/java/net/fabricmc/loom/configuration/mods/ModConfigurationRemapper.java
+@@ -216,7 +216,11 @@ public class ModConfigurationRemapper {
+ 				if (!modDependencyOptions.getRemapContext().isPresent()) {
+ 					final Map<String, String> identity = remapIdentity(extension, extension.getProductionNamespaceEnum().get().toString(),
+ 							MappingsNamespace.NAMED.toString(), bsms, kotlinVersionOf(kotlin.get()));
+-					modDependencyOptions.configureRemapContext(identity);
++					final List<Path> inputs = artifactRefs.stream()
++							.filter(ref -> metadataMap.get(ref).shouldRemap())
++							.map(ArtifactRef::path)
++							.toList();
++					modDependencyOptions.configureRemapContext(identity, project.getPath(), inputs);
+ 				}
+ 
+ 				final ModDependency modDependency = ModDependencyFactory.create(artifact, artifactMetadata, remappedConfig, clientRemappedConfig, modDependencyOptions, project);
+@@ -284,7 +288,8 @@ public class ModConfigurationRemapper {
+ 		final LoomGradleExtension extension = LoomGradleExtension.get(project);
+ 		final String sourceNamespace = extension.getProductionNamespaceEnum().get().toString();
+ 		final String targetNamespace = MappingsNamespace.NAMED.toString();
+-		final Path root = extension.getFiles().getRemappedModCache().toPath().toAbsolutePath().normalize();
++		final Path sharedRoot = extension.getFiles().getRemappedModCache().toPath().toAbsolutePath().normalize();
++		final Path root = modDependencies.getFirst().getOptions().outputRoot(sharedRoot);
+ 
+ 		// classpath：其余 mod 的原始 jar 提供跨 mod 的类型上下文。
+ 		//
+@@ -386,10 +391,8 @@ public class ModConfigurationRemapper {
+ 	 * 指纹于是变成假冲突（同类问题的处置见 {@code ProcessedNamedMinecraftProvider} 的
+ 	 * {@code JarConfigurationKind}）。
+ 	 *
+-	 * <p>刻意**不**列入的是重映射 classpath（其它 mod 的原始 jar）：解析它必须惰性（否则每次配置都要
+-	 * 把所有 remap 配置解析一遍，见 {@code registerRemapTask} 的性能记录），而且多模块工程里各模块的
+-	 * mod 集合本就不同——把它纳入判定会让正常工程被判成冲突。按路径复用是既有语义
+-	 * （配置期由 {@code LocalMavenHelper.isReusable} 决定），这里不改变它。
++	 * <p>实际类路径保留为任务的惰性 {@code @Classpath} 输入。启用 Kotlin 时，按项目及有序批次
++	 * 分配本地根目录，避免绕过消费方的类路径快照。相对产物路径保持一致，等价批次仍可复用构建缓存。
+ 	 *
+ 	 * @param extension 所在项目的 loom 扩展
+ 	 * @param sourceNamespace 源命名空间（项目的生产命名空间）
+@@ -408,6 +411,9 @@ public class ModConfigurationRemapper {
+ 		identity.put("runtimeMojang", Boolean.toString(extension.isForgeLike() && extension.getForgeProvider().usesMojangAtRuntime()));
+ 		identity.put("knownIndyBsms", LoomGradlePlugin.GSON.toJson(knownIndyBsms.stream().sorted().toList()));
+ 		identity.put("kotlinVersion", kotlinVersion);
++		if (!kotlinVersion.isEmpty()) {
++			identity.put("kotlinMetadataReaderMinimum", KotlinClasspathService.MINIMUM_READER_VERSION);
++		}
+ 		return Map.copyOf(identity);
+ 	}
+ 
+diff --git a/src/main/java/net/fabricmc/loom/configuration/mods/dependency/ModDependency.java b/src/main/java/net/fabricmc/loom/configuration/mods/dependency/ModDependency.java
+index cc86c79d..77e11faa 100644
+--- a/src/main/java/net/fabricmc/loom/configuration/mods/dependency/ModDependency.java
++++ b/src/main/java/net/fabricmc/loom/configuration/mods/dependency/ModDependency.java
+@@ -98,7 +98,7 @@ public abstract sealed class ModDependency permits SplitModDependency, SimpleMod
+ 	 */
+ 	protected LocalMavenHelper createMavenHelper(Project project, @Nullable String type) {
+ 		final LoomGradleExtension extension = LoomGradleExtension.get(project);
+-		final Path root = extension.getFiles().getRemappedModCache().toPath();
++		final Path root = options.outputRoot(extension.getFiles().getRemappedModCache().toPath());
+ 		final String fullName = getName() + (type != null ? "-" + type : "");
+ 		return new LocalMavenHelper(getGroup(), fullName, this.version, this.classifier, root, getSnapshotVersion());
+ 	}
+diff --git a/src/main/java/net/fabricmc/loom/configuration/mods/dependency/ModDependencyOptions.java b/src/main/java/net/fabricmc/loom/configuration/mods/dependency/ModDependencyOptions.java
+index 942e4bb0..fa8610fa 100644
+--- a/src/main/java/net/fabricmc/loom/configuration/mods/dependency/ModDependencyOptions.java
++++ b/src/main/java/net/fabricmc/loom/configuration/mods/dependency/ModDependencyOptions.java
+@@ -24,6 +24,8 @@
+ 
+ package net.fabricmc.loom.configuration.mods.dependency;
+ 
++import java.nio.file.Path;
++import java.util.List;
+ import java.util.Map;
+ import java.util.TreeMap;
+ 
+@@ -38,6 +40,10 @@ import net.fabricmc.loom.util.Checksum;
+  * Inputs used to process a mod dependency. The output jar is cached based on these properties.
+  */
+ public abstract class ModDependencyOptions extends CacheKey {
++	// 仅决定本地发布目录。Gradle 以实际的有序类路径、输入归档和映射判定内容复用，
++	// 不把项目路径、绝对文件路径或其它机器相关的存储位置混入可迁移的制品键。
++	private transient String outputScope = "";
++
+ 	public abstract Property<String> getMappings();
+ 
+ 	public abstract Property<Boolean> getInlineRefmap();
+@@ -46,9 +52,30 @@ public abstract class ModDependencyOptions extends CacheKey {
+ 	public abstract Property<String> getRemapContext();
+ 
+ 	public final void configureRemapContext(Map<String, String> identity) {
++		outputScope = "";
+ 		getRemapContext().set(LoomGradlePlugin.GSON.toJson(new TreeMap<>(identity)));
+ 	}
+ 
++	/**
++	 * Kotlin 引用的逻辑名取决于另一个依赖的声明。类路径在任务快照时才解析，不能在配置期
++	 * 仅凭相同坐标就共用首个项目的生产者。同一项目内，批次输入与普通 classpath 的优先级
++	 * 也不同，因此只在实际输入批次相同时共享落位。输入文件内容仍由任务自身跟踪。
++	 */
++	public final void configureRemapContext(Map<String, String> identity, String projectPath, List<Path> inputs) {
++		configureRemapContext(identity);
++
++		if (!identity.getOrDefault("kotlinVersion", "").isEmpty()) {
++			final List<String> paths = inputs.stream().map(path -> path.toAbsolutePath().normalize().toString()).toList();
++			final String scope = LoomGradlePlugin.GSON.toJson(List.of(projectPath, paths));
++			outputScope = "kotlin-" + Checksum.of(scope).sha256().hex(32);
++		}
++	}
++
++	/** 生产、消费与源码附加始终使用同一个本地仓库根目录. */
++	public final Path outputRoot(Path sharedRoot) {
++		return sharedRoot.resolve(outputScope);
++	}
++
+ 	/** 同一批次中，每个依赖使用自己的实际混入模式. */
+ 	public final String artifactKey(ArtifactMetadata.MixinRemapType mixin) {
+ 		return Checksum.of(getJson() + ":" + mixin.name()).sha256().hex(16);
+diff --git a/src/main/java/net/fabricmc/loom/pipeline/RemapModsTask.java b/src/main/java/net/fabricmc/loom/pipeline/RemapModsTask.java
+index 5d3111cc..f9222a99 100644
+--- a/src/main/java/net/fabricmc/loom/pipeline/RemapModsTask.java
++++ b/src/main/java/net/fabricmc/loom/pipeline/RemapModsTask.java
+@@ -98,8 +98,9 @@ import net.fabricmc.tinyremapper.TinyRemapper;
+  * 再逐个 apply。这也意味着不能把它拆成 Artifact Transform。
+  *
+  * <h2>产出落位与共享路径的所有权</h2>
+- * 产物按 Maven 仓库布局写入**构建根下的共享仓库**（{@code .gradle/loom-cache/remapped_mods}：同一构建的
+- * 所有项目共用一个目录，跨工作树通过 Gradle 构建缓存复用），路径由坐标与 cache key 决定。因此「每个项目各注册一份
++ * 产物按 Maven 仓库布局写入构建根下的 {@code .gradle/loom-cache/remapped_mods}。涉及 Kotlin 声明时
++ * 按项目及有序批次隔离本地落位，相同输入通过 Gradle 构建缓存复用，避免首个项目的类路径替代其它项目。
++ * 同一目录内路径由坐标与 cache key 决定。因此「每个配置各注册一份
+  * 生产者」在这里是不成立的：同一条路径上只能有一个生产者，否则两个任务会写同一个文件（Gradle 9.5 对这种
+  * 重叠既不报错也不排序，后完成的覆盖先完成的），而只要有消费方按该路径取产物，
+  * 隐式依赖校验就会以「uses this output of task ... without declaring an explicit or implicit dependency」
+@@ -424,7 +425,7 @@ public abstract class RemapModsTask extends DefaultTask {
+ 				Files.createDirectories(output.getParent());
+ 
+ 				try (OutputConsumerPath outputConsumer = new OutputConsumerPath.Builder(output).build()) {
+-					outputConsumer.addNonClassFiles(input, NonClassCopyMode.FIX_META_INF, remapper);
++					KotlinRemapperClassloader.copyNonClassFiles(outputConsumer, input, NonClassCopyMode.FIX_META_INF, remapper, kotlinClassloaderHolder[0]);
+ 
+ 					// 逐条重映射、逐条写回自己的路径：多条声明各有各的 jar 内路径，合成一份会把彼此覆盖。
+ 					//
+diff --git a/src/main/java/net/fabricmc/loom/task/AbstractRemapJarTask.java b/src/main/java/net/fabricmc/loom/task/AbstractRemapJarTask.java
+index 01f7372a..c52249e0 100644
+--- a/src/main/java/net/fabricmc/loom/task/AbstractRemapJarTask.java
++++ b/src/main/java/net/fabricmc/loom/task/AbstractRemapJarTask.java
+@@ -77,6 +77,7 @@ import net.fabricmc.loom.util.ModPlatform;
+ import net.fabricmc.loom.util.ZipReprocessorUtil;
+ import net.fabricmc.loom.util.ZipUtils;
+ import net.fabricmc.loom.util.gradle.SourceSetHelper;
++import net.fabricmc.loom.util.kotlin.KotlinRemapperClassloader;
+ import net.fabricmc.loom.util.service.ScopedServiceFactory;
+ 
+ @DisableCachingByDefault(because = "Jar task cannot be cached")
+@@ -286,6 +287,11 @@ public abstract class AbstractRemapJarTask extends Jar {
+ 		// for remapping as it might be missing some files added manually to this task.
+ 		protected abstract void execute(Path inputFile) throws IOException;
+ 
++		/** 源码归档按原路径交付，二进制归档按 Tiny 对类与服务的映射交付. */
++		protected String clientEntry(String path) {
++			return path;
++		}
++
+ 		protected void modifyJarManifest() throws IOException {
+ 			int count = ZipUtils.transform(outputFile, Map.of(Constants.Manifest.PATH, bytes -> {
+ 				var manifest = new Manifest(new ByteArrayInputStream(bytes));
+@@ -301,6 +307,8 @@ public abstract class AbstractRemapJarTask extends Jar {
+ 					manifest.getMainAttributes().putValue(Constants.Manifest.MAPPING_NAMESPACE, getParameters().getTargetNamespace().get());
+ 				}
+ 
++				// 输入清单与任务属性合并后才能取得最终清单，选择器仍处于输入命名空间。
++				KotlinRemapperClassloader.mapClientEntries(manifest, this::clientEntry);
+ 				ByteArrayOutputStream out = new ByteArrayOutputStream();
+ 				manifest.write(out);
+ 				return out.toByteArray();
+diff --git a/src/main/java/net/fabricmc/loom/task/RemapJarTask.java b/src/main/java/net/fabricmc/loom/task/RemapJarTask.java
+index 6ad216e8..53f91c5d 100644
+--- a/src/main/java/net/fabricmc/loom/task/RemapJarTask.java
++++ b/src/main/java/net/fabricmc/loom/task/RemapJarTask.java
+@@ -86,6 +86,7 @@ import net.fabricmc.loom.util.ZipUtils;
+ import net.fabricmc.loom.util.cache.AtomicFiles;
+ import net.fabricmc.loom.util.fmj.FabricModJsonFactory;
+ import net.fabricmc.loom.util.fmj.FabricModJsonUtils;
++import net.fabricmc.loom.util.kotlin.KotlinRemapperClassloader;
+ import net.fabricmc.loom.util.service.ScopedServiceFactory;
+ import net.fabricmc.loom.util.service.ServiceFactory;
+ import net.fabricmc.tinyremapper.OutputConsumerPath;
+@@ -319,14 +320,20 @@ public abstract class RemapJarTask extends AbstractRemapJarTask {
+ 			// 改成「先在私有临时文件里生成完整 jar，再 move 落位」后同样保证旧内容不会残留。
+ 			AtomicFiles.publish(outputFile, tmp -> {
+ 				try (OutputConsumerPath outputConsumer = new OutputConsumerPath.Builder(tmp).build()) {
+-					outputConsumer.addNonClassFiles(inputFile);
++					tinyRemapperService.copyNonClassFiles(outputConsumer, inputFile);
+ 					tinyRemapper.apply(outputConsumer, tinyRemapperService.getOrCreateTag(inputFile));
+ 				}
+ 			});
+ 		}
+ 
++		@Override
++		protected String clientEntry(String path) {
++			return tinyRemapper == null ? path : KotlinRemapperClassloader.mapClientEntry(path, tinyRemapper);
++		}
++
+ 		private void markClientOnlyClasses() throws IOException {
+ 			final Stream<Pair<String, ZipUtils.UnsafeUnaryOperator<byte[]>>> tranformers = getParameters().getClientOnlyEntries().get().stream()
++					.map(this::clientEntry)
+ 					.map(s -> new Pair<>(s,
+ 							(ZipUtils.AsmClassOperator) classVisitor -> SidedClassVisitor.CLIENT.insertApplyVisitor(null, classVisitor)
+ 					));
+diff --git a/src/main/java/net/fabricmc/loom/task/service/TinyRemapperService.java b/src/main/java/net/fabricmc/loom/task/service/TinyRemapperService.java
+index b86df3a5..e1cf9153 100644
+--- a/src/main/java/net/fabricmc/loom/task/service/TinyRemapperService.java
++++ b/src/main/java/net/fabricmc/loom/task/service/TinyRemapperService.java
+@@ -73,6 +73,8 @@ import net.fabricmc.loom.util.service.ServiceFactory;
+ import net.fabricmc.loom.util.service.ServiceType;
+ import net.fabricmc.tinyremapper.IMappingProvider;
+ import net.fabricmc.tinyremapper.InputTag;
++import net.fabricmc.tinyremapper.NonClassCopyMode;
++import net.fabricmc.tinyremapper.OutputConsumerPath;
+ import net.fabricmc.tinyremapper.TinyRemapper;
+ import net.fabricmc.tinyremapper.extension.mixin.MixinExtension;
+ 
+@@ -270,6 +272,10 @@ public class TinyRemapperService extends Service<TinyRemapperService.Options> im
+ 		return builder.build();
+ 	}
+ 
++	public void copyNonClassFiles(OutputConsumerPath output, Path input) throws IOException {
++		KotlinRemapperClassloader.copyNonClassFiles(output, input, NonClassCopyMode.UNCHANGED, tinyRemapper, kotlinRemapperClassloader);
++	}
++
+ 	public InputTag getOrCreateTag(Path file) {
+ 		InputTag tag = inputTagMap.get(file.toAbsolutePath().toString());
+ 
+diff --git a/src/main/java/net/fabricmc/loom/util/kotlin/KotlinClasspathService.java b/src/main/java/net/fabricmc/loom/util/kotlin/KotlinClasspathService.java
+index 1c60f9e9..5838e58d 100644
+--- a/src/main/java/net/fabricmc/loom/util/kotlin/KotlinClasspathService.java
++++ b/src/main/java/net/fabricmc/loom/util/kotlin/KotlinClasspathService.java
+@@ -44,6 +44,8 @@ import net.fabricmc.loom.util.service.ServiceFactory;
+ import net.fabricmc.loom.util.service.ServiceType;
+ 
+ public final class KotlinClasspathService extends Service<KotlinClasspathService.Options> implements KotlinClasspath {
++	// 仅限定隔离读取器的 API 下限，项目自身的 Kotlin 插件、编译器和运行时不受影响。
++	public static final String MINIMUM_READER_VERSION = "2.3.20";
+ 	public static ServiceType<Options, KotlinClasspathService> TYPE = new ServiceType<>(Options.class, KotlinClasspathService.class);
+ 
+ 	public interface Options extends Service.Options {
+@@ -73,6 +75,12 @@ public final class KotlinClasspathService extends Service<KotlinClasspathService
+ 				project.getDependencies().create("org.jetbrains.kotlin:kotlin-metadata-jvm:" + kotlinVersion)
+ 		);
+ 
++		// 新版读取器将旧式函数及属性上下文接收者转换为上下文参数，并按输入元数据版本写回。
++		for (String module : new String[] {"kotlin-stdlib", "kotlin-metadata-jvm"}) {
++			detachedConfiguration.getDependencyConstraints().add(project.getDependencies().getConstraints()
++					.create("org.jetbrains.kotlin:" + module + ":" + MINIMUM_READER_VERSION));
++		}
++
+ 		return TYPE.create(project, options -> {
+ 			options.getClasspath().from(detachedConfiguration);
+ 			options.getKotlinVersion().set(kotlinVersion);
+diff --git a/src/main/java/net/fabricmc/loom/util/kotlin/KotlinMetadataTinyRemapperExtension.java b/src/main/java/net/fabricmc/loom/util/kotlin/KotlinMetadataTinyRemapperExtension.java
+index 1e13a350..37b01ca9 100644
+--- a/src/main/java/net/fabricmc/loom/util/kotlin/KotlinMetadataTinyRemapperExtension.java
++++ b/src/main/java/net/fabricmc/loom/util/kotlin/KotlinMetadataTinyRemapperExtension.java
+@@ -24,7 +24,11 @@
+ 
+ package net.fabricmc.loom.util.kotlin;
+ 
++import java.nio.file.Path;
++
++import net.fabricmc.tinyremapper.OutputConsumerPath;
+ import net.fabricmc.tinyremapper.TinyRemapper;
+ 
+ public interface KotlinMetadataTinyRemapperExtension extends TinyRemapper.ApplyVisitorProvider, TinyRemapper.Extension {
++	OutputConsumerPath.ResourceRemapper moduleRemapper(Path inputRoot);
+ }
+diff --git a/src/main/java/net/fabricmc/loom/util/kotlin/KotlinRemapperClassloader.java b/src/main/java/net/fabricmc/loom/util/kotlin/KotlinRemapperClassloader.java
+index 45ad0873..21210520 100644
+--- a/src/main/java/net/fabricmc/loom/util/kotlin/KotlinRemapperClassloader.java
++++ b/src/main/java/net/fabricmc/loom/util/kotlin/KotlinRemapperClassloader.java
+@@ -24,14 +24,37 @@
+ 
+ package net.fabricmc.loom.util.kotlin;
+ 
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
+ import java.net.URL;
+ import java.net.URLClassLoader;
++import java.nio.file.FileSystem;
++import java.nio.file.FileSystems;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.ArrayList;
+ import java.util.Arrays;
++import java.util.Enumeration;
++import java.util.HashMap;
+ import java.util.List;
++import java.util.Map;
++import java.util.ServiceLoader;
++import java.util.function.UnaryOperator;
++import java.util.jar.Manifest;
++import java.util.stream.Collectors;
+ import java.util.stream.Stream;
+ 
++import org.jspecify.annotations.Nullable;
++
+ import net.fabricmc.loom.LoomGradlePlugin;
+ import net.fabricmc.loom.kotlin.remapping.KotlinMetadataTinyRemapperExtensionImpl;
++import net.fabricmc.loom.util.Constants;
++import net.fabricmc.tinyremapper.MetaInfFixer;
++import net.fabricmc.tinyremapper.NonClassCopyMode;
++import net.fabricmc.tinyremapper.OutputConsumerPath;
++import net.fabricmc.tinyremapper.TinyRemapper;
+ 
+ /**
+  * Used to run the Kotlin remapper with a specific version of Kotlin that may not match the kotlin version included with gradle.
+@@ -41,9 +64,11 @@ public class KotlinRemapperClassloader extends URLClassLoader {
+ 	private static final List<String> PARENT_PACKAGES = List.of(
+ 			"net.fabricmc.tinyremapper",
+ 			"net.fabricmc.loom.util.kotlin",
++			"com.google.protobuf.",
+ 			"org.objectweb.asm",
+ 			"org.slf4j"
+ 	);
++	private @Nullable KotlinMetadataTinyRemapperExtension extension;
+ 
+ 	private KotlinRemapperClassloader(URL[] urls) {
+ 		super(urls, null);
+@@ -76,15 +101,103 @@ public class KotlinRemapperClassloader extends URLClassLoader {
+ 		return Arrays.stream(classes).map(klass -> klass.getProtectionDomain().getCodeSource().getLocation());
+ 	}
+ 
+-	/**
+-	 * Load the {@link KotlinMetadataTinyRemapperExtensionImpl} class on the new classloader.
+-	 */
+-	public KotlinMetadataTinyRemapperExtension getTinyRemapperExtension() {
+-		try {
+-			Class<?> klass = this.loadClass(KotlinMetadataTinyRemapperExtensionImpl.class.getCanonicalName());
+-			return (KotlinMetadataTinyRemapperExtension) klass.getField("INSTANCE").get(null);
+-		} catch (ClassNotFoundException | IllegalAccessException | NoSuchFieldException e) {
+-			throw new RuntimeException("Failed to create instance", e);
++	@Override
++	public Enumeration<URL> getResources(String name) throws IOException {
++		// 开发时 Kotlin 类和资源可以位于不同目录。只有 Loom 自己的 SPI 配置来自插件类加载器。
++		if (name.equals("META-INF/services/" + KotlinMetadataTinyRemapperExtension.class.getName())) {
++			return LoomGradlePlugin.class.getClassLoader().getResources(name);
++		}
++
++		return super.getResources(name);
++	}
++
++	/** 通过 SPI 在隔离的 Kotlin 类路径中加载重映射扩展. */
++	public synchronized KotlinMetadataTinyRemapperExtension getTinyRemapperExtension() {
++		if (extension == null) {
++			extension = ServiceLoader.load(KotlinMetadataTinyRemapperExtension.class, this)
++					.findFirst()
++					.orElseThrow(() -> new IllegalStateException("缺少 Loom Kotlin 重映射扩展"));
++		}
++
++		return extension;
++	}
++
++	/** 与类转换共用 Kotlin 版本。只从当前输入读取显式逻辑包，避免借用另一个依赖中的同名声明. */
++	public static void copyNonClassFiles(OutputConsumerPath output, Path input, NonClassCopyMode mode,
++			TinyRemapper remapper, @Nullable KotlinRemapperClassloader loader) throws IOException {
++		try (FileSystem archive = Files.isDirectory(input) ? null : FileSystems.newFileSystem(input)) {
++			Path root = archive == null ? input : archive.getPath("/");
++			List<OutputConsumerPath.ResourceRemapper> resources = new ArrayList<>();
++
++			if (loader != null) {
++				resources.add(loader.getTinyRemapperExtension().moduleRemapper(root));
++			}
++
++			resources.add(new MappedServices(mode));
++			resources.addAll(mode.remappers);
++			output.addNonClassFiles(root, remapper, false, resources);
++		}
++	}
++
++	/** 正式归档的类标记与拆分清单使用相同的实际条目映射. */
++	public static String mapClientEntry(String path, TinyRemapper remapper) {
++		if (path.endsWith(".class")) {
++			return remapper.getEnvironment().getRemapper().mapType(path.substring(0, path.length() - 6)) + ".class";
++		}
++
++		final String services = "META-INF/services/";
++		return path.startsWith(services) ? services + MappedServices.mapService(path.substring(services.length()), remapper) : path;
++	}
++
++	public static void mapClientEntries(Manifest manifest, UnaryOperator<String> mapper) {
++		final String clients = manifest.getMainAttributes().getValue(Constants.Manifest.CLIENT_ENTRIES);
++
++		if (clients != null && !clients.isBlank()) {
++			final String mapped = Arrays.stream(clients.split(";")).map(mapper).collect(Collectors.joining(";"));
++			manifest.getMainAttributes().putValue(Constants.Manifest.CLIENT_ENTRIES, mapped);
++		}
++	}
++
++	/** 两个复制入口共用 Tiny 的 SPI 文件映射。正式归档在合并清单后再映射路径，避免重复改名. */
++	private static final class MappedServices implements OutputConsumerPath.ResourceRemapper {
++		private final Map<String, String> sources = new HashMap<>();
++		private final NonClassCopyMode mode;
++
++		private MappedServices(NonClassCopyMode mode) {
++			this.mode = mode;
++		}
++
++		@Override
++		public boolean canTransform(TinyRemapper remapper, Path path) {
++			return path.getNameCount() == 3 && path.startsWith("META-INF/services")
++					|| mode == NonClassCopyMode.FIX_META_INF && path.equals(path.getFileSystem().getPath(Constants.Manifest.PATH));
++		}
++
++		@Override
++		public void transform(Path destination, Path path, InputStream input, TinyRemapper remapper) throws IOException {
++			if (path.getNameCount() == 3) {
++				final String source = path.getFileName().toString();
++				final String mapped = mapService(source, remapper);
++				final String previous = sources.putIfAbsent(mapped, source);
++
++				if (previous != null) {
++					throw new IOException("SPI 服务重映射重名：" + previous + " 与 " + source + " -> " + mapped);
++				}
++
++				MetaInfFixer.INSTANCE.transform(destination, path, input, remapper);
++				return;
++			}
++
++			final Manifest manifest = new Manifest(input);
++			mapClientEntries(manifest, entry -> mapClientEntry(entry, remapper));
++
++			final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
++			manifest.write(bytes);
++			MetaInfFixer.INSTANCE.transform(destination, path, new ByteArrayInputStream(bytes.toByteArray()), remapper);
++		}
++
++		private static String mapService(String name, TinyRemapper remapper) {
++			return remapper.getEnvironment().getRemapper().mapType(name.replace('.', '/')).replace('/', '.');
+ 		}
+ 	}
+ }
+diff --git a/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinClassMetadataRemappingAnnotationVisitor.kt b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinClassMetadataRemappingAnnotationVisitor.kt
+index e2465ff9..522799b7 100644
+--- a/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinClassMetadataRemappingAnnotationVisitor.kt
++++ b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinClassMetadataRemappingAnnotationVisitor.kt
+@@ -29,6 +29,7 @@ import org.objectweb.asm.Opcodes
+ import org.objectweb.asm.commons.Remapper
+ import org.objectweb.asm.tree.AnnotationNode
+ import org.slf4j.LoggerFactory
++import kotlin.metadata.jvm.JvmFieldSignature
+ import kotlin.metadata.jvm.KotlinClassMetadata
+ import kotlin.metadata.jvm.Metadata
+ 
+@@ -38,18 +39,14 @@ class KotlinClassMetadataRemappingAnnotationVisitor(
+     val className: String?,
+ ) : AnnotationNode(Opcodes.ASM9, KotlinMetadataRemappingClassVisitor.ANNOTATION_DESCRIPTOR) {
+     private val logger = LoggerFactory.getLogger(javaClass)
+-
+-    override fun visit(
+-        name: String?,
+-        value: Any?,
+-    ) {
+-        super.visit(name, value)
+-    }
++    internal var onMetadata: ((KotlinClassMetadata) -> Unit)? = null
++    internal var fieldOwner: ((String, JvmFieldSignature) -> String)? = null
++    internal var topLevelAlias: ((String, KotlinAliasReference) -> String)? = null
+ 
+     override fun visitEnd() {
+         super.visitEnd()
+ 
+-        val header = readHeader() ?: return
++        val header = readKotlinHeader() ?: return accept(next)
+ 
+         val headerVersion = KotlinVersion(header.metadataVersion[0], header.metadataVersion[1], 0)
+         val currentMinorVersion = KotlinVersion(KotlinVersion.CURRENT.major, KotlinVersion.CURRENT.minor, 0)
+@@ -62,112 +59,72 @@ class KotlinClassMetadataRemappingAnnotationVisitor(
+             )
+         }
+         val metadata = KotlinClassMetadata.readLenient(header)
++        onMetadata?.invoke(metadata)
+         if (metadata.version.major < 1 || (metadata.version.major == 1 && metadata.version.minor < 4)) {
+             logger.warn("$className is not supported by kotlin metadata remapping (version: ${metadata.version})")
+             accept(next)
+             return
+         }
+ 
+-        when (metadata) {
+-            is KotlinClassMetadata.Class -> {
+-                var klass = metadata.kmClass
+-                klass = KotlinClassRemapper(remapper).remap(klass)
+-                val remapped = KotlinClassMetadata.Class(klass, metadata.version, metadata.flags).write()
+-                writeClassHeader(remapped)
+-                validateKotlinClassHeader(remapped, header)
+-            }
++        val mapper = KotlinClassRemapper(remapper, requireNotNull(className))
++        mapper.fieldOwner = fieldOwner
++        mapper.topLevelAlias = topLevelAlias
++        mapper.logicalPackage = header.packageName
++        val remapped =
++            when (metadata) {
++                is KotlinClassMetadata.Class -> {
++                    KotlinClassMetadata.Class(mapper.remap(metadata.kmClass), metadata.version, metadata.flags)
++                }
+ 
+-            is KotlinClassMetadata.SyntheticClass -> {
+-                var klambda = metadata.kmLambda
++                is KotlinClassMetadata.SyntheticClass -> {
++                    val lambda = metadata.kmLambda ?: return accept(next)
++                    KotlinClassMetadata.SyntheticClass(mapper.remap(lambda), metadata.version, metadata.flags)
++                }
+ 
+-                if (klambda != null) {
+-                    klambda = KotlinClassRemapper(remapper).remap(klambda)
+-                    val remapped = KotlinClassMetadata.SyntheticClass(klambda, metadata.version, metadata.flags).write()
+-                    writeClassHeader(remapped)
+-                    validateKotlinClassHeader(remapped, header)
+-                } else {
+-                    accept(next)
++                is KotlinClassMetadata.FileFacade -> {
++                    KotlinClassMetadata.FileFacade(mapper.remap(metadata.kmPackage), metadata.version, metadata.flags)
+                 }
+-            }
+ 
+-            is KotlinClassMetadata.FileFacade -> {
+-                var kpackage = metadata.kmPackage
+-                kpackage = KotlinClassRemapper(remapper).remap(kpackage)
+-                val remapped = KotlinClassMetadata.FileFacade(kpackage, metadata.version, metadata.flags).write()
+-                writeClassHeader(remapped)
+-                validateKotlinClassHeader(remapped, header)
+-            }
++                is KotlinClassMetadata.MultiFileClassPart -> {
++                    KotlinClassMetadata.MultiFileClassPart(
++                        mapper.remap(metadata.kmPackage),
++                        remapper.mapType(metadata.facadeClassName),
++                        metadata.version,
++                        metadata.flags,
++                    )
++                }
+ 
+-            is KotlinClassMetadata.MultiFileClassPart -> {
+-                var kpackage = metadata.kmPackage
+-                kpackage = KotlinClassRemapper(remapper).remap(kpackage)
+-                val remapped =
+-                    KotlinClassMetadata
+-                        .MultiFileClassPart(
+-                            kpackage,
+-                            metadata.facadeClassName,
+-                            metadata.version,
+-                            metadata.flags,
+-                        ).write()
+-                writeClassHeader(remapped)
+-                validateKotlinClassHeader(remapped, header)
+-            }
++                is KotlinClassMetadata.MultiFileClassFacade -> {
++                    KotlinClassMetadata.MultiFileClassFacade(
++                        metadata.partClassNames.map(remapper::mapType),
++                        metadata.version,
++                        metadata.flags,
++                    )
++                }
+ 
+-            is KotlinClassMetadata.MultiFileClassFacade, is KotlinClassMetadata.Unknown -> {
+-                // do nothing
+-                accept(next)
+-            }
+-        }
++                is KotlinClassMetadata.Unknown -> return accept(next)
++            }.write()
++        writeClassHeader(remapped)
++        validateKotlinClassHeader(remapped, header)
+     }
+ 
+-    @Suppress("UNCHECKED_CAST")
+-    private fun readHeader(): Metadata? {
+-        var kind: Int? = null
+-        var metadataVersion: IntArray? = null
+-        var data1: Array<String>? = null
+-        var data2: Array<String>? = null
+-        var extraString: String? = null
+-        var packageName: String? = null
+-        var extraInt: Int? = null
+-
+-        if (values == null) {
+-            return null
+-        }
+-
+-        values.chunked(2).forEach { (name, value) ->
+-            when (name) {
+-                "k" -> kind = value as Int
+-                "mv" -> metadataVersion = (value as List<Int>).toIntArray()
+-                "d1" -> data1 = (value as List<String>).toTypedArray()
+-                "d2" -> data2 = (value as List<String>).toTypedArray()
+-                "xs" -> extraString = value as String
+-                "pn" -> packageName = value as String
+-                "xi" -> extraInt = value as Int
++    private fun writeClassHeader(header: Metadata) {
++        // 写入器只负责声明载荷。保留原始版本、标志、逻辑包名和未知扩展字段。
++        // 只有多文件部件的 xs 是门面内部名，其他种类下的 xs 不参与映射。
++        val payload = mutableMapOf("d1" to header.data1.toList(), "d2" to header.data2.toList())
++        for (i in values.indices step 2) {
++            when (val key = values[i] as String) {
++                "d1", "d2" -> values[i + 1] = requireNotNull(payload.remove(key))
++                "xs" -> if (header.kind == KotlinClassMetadata.MULTI_FILE_CLASS_PART_KIND) values[i + 1] = header.extraString
+             }
+         }
+-
+-        return Metadata(kind, metadataVersion, data1, data2, extraString, packageName, extraInt)
+-    }
+-
+-    private fun writeClassHeader(header: Metadata) {
+-        val newNode = AnnotationNode(api, desc)
+-        newNode.values = this.values.toMutableList()
+-
+-        newNode.run {
+-            for (i in values.indices step 2) {
+-                when (values[i]) {
+-                    "k" -> values[i + 1] = header.kind
+-                    "mv" -> values[i + 1] = header.metadataVersion.toList()
+-                    "d1" -> values[i + 1] = header.data1.toList()
+-                    "d2" -> values[i + 1] = header.data2.toList()
+-                    "xs" -> values[i + 1] = header.extraString
+-                    "pn" -> values[i + 1] = header.packageName
+-                    "xi" -> values[i + 1] = header.extraInt
+-                }
++        for ((key, contents) in payload) {
++            if (contents.isNotEmpty()) {
++                values.add(key)
++                values.add(contents)
+             }
+         }
+-
+-        newNode.accept(next)
++        accept(next)
+     }
+ 
+     private fun validateKotlinClassHeader(
+@@ -184,3 +141,31 @@ class KotlinClassMetadataRemappingAnnotationVisitor(
+         }
+     }
+ }
++
++internal fun AnnotationNode.readKotlinHeader(): Metadata? {
++    var kind: Int? = null
++    var metadataVersion: IntArray? = null
++    var data1: Array<String>? = null
++    var data2: Array<String>? = null
++    var extraString: String? = null
++    var packageName: String? = null
++    var extraInt: Int? = null
++
++    if (values == null) {
++        return null
++    }
++
++    values.chunked(2).forEach { (name, value) ->
++        when (name) {
++            "k" -> kind = value as Int
++            "mv" -> metadataVersion = (value as List<*>).map { it as Int }.toIntArray()
++            "d1" -> data1 = (value as List<*>).map { it as String }.toTypedArray()
++            "d2" -> data2 = (value as List<*>).map { it as String }.toTypedArray()
++            "xs" -> extraString = value as String
++            "pn" -> packageName = value as String
++            "xi" -> extraInt = value as Int
++        }
++    }
++
++    return Metadata(kind, metadataVersion, data1, data2, extraString, packageName, extraInt)
++}
+diff --git a/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinClassRemapper.kt b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinClassRemapper.kt
+index c72a82a6..57ea7904 100644
+--- a/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinClassRemapper.kt
++++ b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinClassRemapper.kt
+@@ -24,13 +24,18 @@
+ 
+ package net.fabricmc.loom.kotlin.remapping
+ 
++import net.fabricmc.tinyremapper.api.TrRemapper
+ import org.objectweb.asm.commons.Remapper
++import kotlin.contracts.ExperimentalContracts
+ import kotlin.metadata.ClassName
++import kotlin.metadata.ExperimentalAnnotationsInMetadata
+ import kotlin.metadata.ExperimentalContextReceivers
+ import kotlin.metadata.KmAnnotation
++import kotlin.metadata.KmAnnotationArgument
+ import kotlin.metadata.KmClass
+ import kotlin.metadata.KmClassifier
+ import kotlin.metadata.KmConstructor
++import kotlin.metadata.KmEffectExpression
+ import kotlin.metadata.KmFlexibleTypeUpperBound
+ import kotlin.metadata.KmFunction
+ import kotlin.metadata.KmLambda
+@@ -45,8 +50,10 @@ import kotlin.metadata.isLocalClassName
+ import kotlin.metadata.jvm.JvmFieldSignature
+ import kotlin.metadata.jvm.JvmMethodSignature
+ import kotlin.metadata.jvm.annotations
++import kotlin.metadata.jvm.anonymousObjectOriginName
+ import kotlin.metadata.jvm.fieldSignature
+ import kotlin.metadata.jvm.getterSignature
++import kotlin.metadata.jvm.lambdaClassOriginName
+ import kotlin.metadata.jvm.localDelegatedProperties
+ import kotlin.metadata.jvm.setterSignature
+ import kotlin.metadata.jvm.signature
+@@ -54,19 +61,52 @@ import kotlin.metadata.jvm.syntheticMethodForAnnotations
+ import kotlin.metadata.jvm.syntheticMethodForDelegate
+ import kotlin.metadata.jvm.toJvmInternalName
+ 
+-@OptIn(ExperimentalContextReceivers::class)
++@OptIn(
++    ExperimentalContextReceivers::class,
++    ExperimentalContextParameters::class,
++    ExperimentalContracts::class,
++    ExperimentalAnnotationsInMetadata::class,
++)
+ class KotlinClassRemapper(
+     private val remapper: Remapper,
++    private val owner: String?,
+ ) {
++    constructor(remapper: Remapper) : this(remapper, null)
++
++    internal var fieldOwner: ((String, JvmFieldSignature) -> String)? = null
++    internal var topLevelAlias: ((String, KotlinAliasReference) -> String)? = null
++    internal var logicalPackage: String = ""
++
+     fun remap(clazz: KmClass): KmClass {
++        if (owner == null) {
++            val mapper = KotlinClassRemapper(remapper, clazz.name.toJvmInternalName().replace('.', '$'))
++            mapper.fieldOwner = fieldOwner
++            mapper.topLevelAlias = topLevelAlias
++            return mapper.remap(clazz)
++        }
+         clazz.name = remap(clazz.name)
++        clazz.anonymousObjectOriginName = clazz.anonymousObjectOriginName?.let(remapper::mapType)
+         clazz.typeParameters.replaceAll(this::remap)
+         clazz.supertypes.replaceAll(this::remap)
++        // 类上的旧式上下文接收者仍保存在二进制元数据中，没有等价的命名参数 API。
++        clazz.contextReceiverTypes.replaceAll(this::remap)
++        clazz.annotations.replaceAll(this::remap)
++        val entries = mutableSetOf<String>()
++        clazz.kmEnumEntries.forEach {
++            it.name = remapper.mapFieldName(owner, it.name, "L$owner;")
++            require(entries.add(it.name)) { "Kotlin 枚举项映射冲突：$owner.${it.name}" }
++            it.annotations.replaceAll(this::remap)
++        }
++        clazz.inlineClassUnderlyingType = clazz.inlineClassUnderlyingType?.let { remap(it) }
+         clazz.functions.replaceAll(this::remap)
+         clazz.properties.replaceAll(this::remap)
+         clazz.typeAliases.replaceAll(this::remap)
+         clazz.constructors.replaceAll(this::remap)
+-        clazz.nestedClasses.replaceAll(this::remap)
++        // Kotlin 保存短名，和 JVM InnerClasses 的 inner_name 必须使用相同映射。
++        fun inner(short: String): String = remapper.mapInnerClassName("$owner\$$short", owner, short)
++        clazz.nestedClasses.replaceAll(::inner)
++        require(clazz.nestedClasses.distinct().size == clazz.nestedClasses.size) { "Kotlin 嵌套类映射冲突：$owner" }
++        clazz.companionObject = clazz.companionObject?.let(::inner)
+         clazz.sealedSubclasses.replaceAll(this::remap)
+         clazz.localDelegatedProperties.replaceAll(this::remap)
+         return clazz
+@@ -78,6 +118,20 @@ class KotlinClassRemapper(
+     }
+ 
+     fun remap(pkg: KmPackage): KmPackage {
++        // 单类访问器没有 Tiny 的全量分析阶段，仍能直接解析本文件内的别名。
++        if (owner != null && topLevelAlias == null && pkg.typeAliases.isNotEmpty()) {
++            fun scope(host: String): String {
++                val path = logicalPackage.replace('.', '/').ifEmpty { host.substringBeforeLast('/', "") }
++                return if (path.isEmpty()) "" else "$path/"
++            }
++            val before = scope(owner)
++            val after = scope(remapper.mapType(owner))
++            val aliases = pkg.typeAliases.associate { before + it.name to after + it.name }
++            val mapper = KotlinClassRemapper(remapper, owner)
++            mapper.fieldOwner = fieldOwner
++            mapper.topLevelAlias = { _, reference -> aliases[reference.name] ?: reference.name }
++            return mapper.remap(pkg)
++        }
+         pkg.functions.replaceAll(this::remap)
+         pkg.properties.replaceAll(this::remap)
+         pkg.typeAliases.replaceAll(this::remap)
+@@ -86,55 +140,75 @@ class KotlinClassRemapper(
+     }
+ 
+     private fun remap(name: ClassName): ClassName {
+-        val local = name.isLocalClassName()
+-
+-        // Ensure that none inner classes with names containing $ are persisted.
+-        // See: https://github.com/FabricMC/fabric-loom/issues/1363 fix suggested by fan87
+-        val normalizedName = name.replace('$', '\n')
+-        val remapped =
+-            remapper
+-                .map(normalizedName.toJvmInternalName())
+-                .replace('$', '.')
+-                .replace('\n', '$')
+-
+-        if (local) {
+-            return ".$remapped"
+-        }
+-
+-        return remapped
++        val internalName = name.toJvmInternalName().replace('.', '$')
++        val mapped = remapper.map(internalName)
++        // 未映射的名字必须逐字保留，局部类和普通类名中的美元符号不是嵌套分隔符。
++        if (mapped == internalName) return name
++        if (name.isLocalClassName()) return ".$mapped"
++        return if ('.' in name) mapped.replace('$', '.') else mapped
+     }
+ 
+-    private fun remap(type: KmType): KmType {
++    private fun remap(type: KmType): KmType = remapType(type, null)
++
++    private fun remapType(
++        type: KmType,
++        expansion: KmType?,
++    ): KmType {
++        // 缩写使用的是原始展开类型。先定位声明，再对展开类型及其实参执行 Tiny 映射。
++        type.abbreviatedType = type.abbreviatedType?.let { remapType(it, type) }
+         type.classifier =
+             when (val classifier = type.classifier) {
+                 is KmClassifier.Class -> KmClassifier.Class(remap(classifier.name))
+                 is KmClassifier.TypeParameter -> KmClassifier.TypeParameter(classifier.id)
+-                is KmClassifier.TypeAlias -> KmClassifier.TypeAlias(remap(classifier.name))
++                is KmClassifier.TypeAlias -> KmClassifier.TypeAlias(remapAlias(KotlinAliasReference(classifier.name, type, expansion)))
+             }
+         type.arguments.replaceAll(this::remap)
+-        type.abbreviatedType = type.abbreviatedType?.let { remap(it) }
+         type.outerType = type.outerType?.let { remap(it) }
+         type.flexibleTypeUpperBound = type.flexibleTypeUpperBound?.let { remap(it) }
+         type.annotations.replaceAll(this::remap)
+         return type
+     }
+ 
++    private fun remapAlias(reference: KotlinAliasReference): String {
++        val name = reference.name
++        // 嵌套别名的宿主是类，最后一个分隔符后为逻辑名，不能当作字段或内部类改名。
++        if ('.' in name) return remap(name.substringBeforeLast('.')) + "." + name.substringAfterLast('.')
++        return owner?.let { topLevelAlias?.invoke(it, reference) } ?: name
++    }
++
+     private fun remap(function: KmFunction): KmFunction {
++        function.lambdaClassOriginName = function.lambdaClassOriginName?.let(remapper::mapType)
+         function.typeParameters.replaceAll(this::remap)
+         function.receiverParameterType = function.receiverParameterType?.let { remap(it) }
+-        @Suppress("DEPRECATION_ERROR")
+-        function.contextReceiverTypes.replaceAll(this::remap)
++        function.contextParameters.replaceAll(this::remap)
++        function.annotations.replaceAll(this::remap)
++        function.extensionReceiverParameterAnnotations.replaceAll(this::remap)
+         function.valueParameters.replaceAll(this::remap)
+         function.returnType = remap(function.returnType)
++        function.contract?.effects?.forEach { effect ->
++            effect.constructorArguments.forEach(::remapEffect)
++            effect.conclusion?.let(::remapEffect)
++        }
+         function.signature = function.signature?.let { remap(it) }
+         return function
+     }
+ 
++    private fun remapEffect(expression: KmEffectExpression) {
++        expression.isInstanceType = expression.isInstanceType?.let { remap(it) }
++        expression.andArguments.forEach(::remapEffect)
++        expression.orArguments.forEach(::remapEffect)
++    }
++
+     private fun remap(property: KmProperty): KmProperty {
+         property.typeParameters.replaceAll(this::remap)
+         property.receiverParameterType = property.receiverParameterType?.let { remap(it) }
+-        @Suppress("DEPRECATION_ERROR")
+-        property.contextReceiverTypes.replaceAll(this::remap)
++        property.contextParameters.replaceAll(this::remap)
++        property.annotations.replaceAll(this::remap)
++        property.extensionReceiverParameterAnnotations.replaceAll(this::remap)
++        property.backingFieldAnnotations.replaceAll(this::remap)
++        property.delegateFieldAnnotations.replaceAll(this::remap)
++        property.getter.annotations.replaceAll(this::remap)
++        property.setter?.annotations?.replaceAll(this::remap)
+         property.setterParameter = property.setterParameter?.let { remap(it) }
+         property.returnType = remap(property.returnType)
+         property.fieldSignature = property.fieldSignature?.let { remap(it) }
+@@ -154,6 +228,7 @@ class KotlinClassRemapper(
+     }
+ 
+     private fun remap(constructor: KmConstructor): KmConstructor {
++        constructor.annotations.replaceAll(this::remap)
+         constructor.valueParameters.replaceAll(this::remap)
+         constructor.signature = constructor.signature?.let { remap(it) }
+         return constructor
+@@ -177,16 +252,60 @@ class KotlinClassRemapper(
+         KmFlexibleTypeUpperBound(remap(flexibleTypeUpperBound.type), flexibleTypeUpperBound.typeFlexibilityId)
+ 
+     private fun remap(valueParameter: KmValueParameter): KmValueParameter {
++        valueParameter.annotations.replaceAll(this::remap)
++        valueParameter.annotationParameterDefaultValue = valueParameter.annotationParameterDefaultValue?.let(::remapArgument)
+         valueParameter.type = remap(valueParameter.type)
+         valueParameter.varargElementType = valueParameter.varargElementType?.let { remap(it) }
+         return valueParameter
+     }
+ 
+-    private fun remap(annotation: KmAnnotation): KmAnnotation = KmAnnotation(remap(annotation.className), annotation.arguments)
++    private fun remap(annotation: KmAnnotation): KmAnnotation {
++        val descriptor = "L${annotation.className.toJvmInternalName().replace('.', '$')};"
++        val arguments = linkedMapOf<String, KmAnnotationArgument>()
++        for ((name, argument) in annotation.arguments) {
++            val mapped =
++                if (remapper is TrRemapper) {
++                    remapper.mapAnnotationAttributeName(descriptor, name, null)
++                } else {
++                    remapper.mapAnnotationAttributeName(descriptor, name)
++                }
++            require(arguments.put(mapped, remapArgument(argument)) == null) { "Kotlin 注解参数映射冲突：$descriptor.$mapped" }
++        }
++        return KmAnnotation(remap(annotation.className), arguments)
++    }
+ 
+-    private fun remap(signature: JvmMethodSignature): JvmMethodSignature =
+-        JvmMethodSignature(signature.name, remapper.mapMethodDesc(signature.descriptor))
++    private fun remapArgument(argument: KmAnnotationArgument): KmAnnotationArgument =
++        when (argument) {
++            is KmAnnotationArgument.KClassValue -> argument.copy(className = remap(argument.className))
++            is KmAnnotationArgument.ArrayKClassValue -> argument.copy(className = remap(argument.className))
++            is KmAnnotationArgument.AnnotationValue -> argument.copy(annotation = remap(argument.annotation))
++            is KmAnnotationArgument.ArrayValue -> argument.copy(elements = argument.elements.map(::remapArgument))
++            is KmAnnotationArgument.EnumValue -> {
++                val enumOwner = argument.enumClassName.toJvmInternalName().replace('.', '$')
++                val entry = remapper.mapFieldName(enumOwner, argument.enumEntryName, "L$enumOwner;")
++                KmAnnotationArgument.EnumValue(remap(argument.enumClassName), entry)
++            }
++            is KmAnnotationArgument.LiteralValue<*> -> argument
++        }
++
++    private fun remap(signature: JvmMethodSignature): JvmMethodSignature {
++        // 使用与字节码访问器相同的原始宿主和描述符，继承传播由 TinyRemapper 的完整类路径负责。
++        // <anonymous> 是挂起匿名函数的逻辑占位符，不是方法表中的声明。
++        val name =
++            if (owner == null || signature.name.startsWith('<')) {
++                signature.name
++            } else {
++                remapper.mapMethodName(owner, signature.name, signature.descriptor)
++            }
++        return JvmMethodSignature(name, remapper.mapMethodDesc(signature.descriptor))
++    }
+ 
+     private fun remap(signature: JvmFieldSignature): JvmFieldSignature =
+-        JvmFieldSignature(signature.name, remapper.mapDesc(signature.descriptor))
++        JvmFieldSignature(
++            owner?.let {
++                val declaring = fieldOwner?.invoke(it, signature) ?: it
++                remapper.mapFieldName(declaring, signature.name, signature.descriptor)
++            } ?: signature.name,
++            remapper.mapDesc(signature.descriptor),
++        )
+ }
+diff --git a/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinMetadataRemappingClassVisitor.kt b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinMetadataRemappingClassVisitor.kt
+index 88aefaf2..f41553fd 100644
+--- a/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinMetadataRemappingClassVisitor.kt
++++ b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinMetadataRemappingClassVisitor.kt
+@@ -31,26 +31,22 @@ import org.objectweb.asm.MethodVisitor
+ import org.objectweb.asm.Opcodes
+ import org.objectweb.asm.Type
+ import org.objectweb.asm.commons.Remapper
++import org.objectweb.asm.tree.MethodNode
+ 
+-class KotlinMetadataRemappingClassVisitor(
++class KotlinMetadataRemappingClassVisitor internal constructor(
+     private val remapper: Remapper,
+     next: ClassVisitor?,
++    private val callables: KotlinCallableReferences,
+ ) : ClassVisitor(Opcodes.ASM9, next) {
++    constructor(remapper: Remapper, next: ClassVisitor?) : this(remapper, next, KotlinCallableReferences(remapper))
++
+     companion object {
+         val ANNOTATION_DESCRIPTOR: String = Type.getDescriptor(Metadata::class.java)
+-        private val KOTLIN_PROPERTY_REFERENCE_IMPLS =
+-            setOf(
+-                "kotlin/jvm/internal/PropertyReference0Impl",
+-                "kotlin/jvm/internal/PropertyReference1Impl",
+-                "kotlin/jvm/internal/PropertyReference2Impl",
+-                "kotlin/jvm/internal/MutablePropertyReference0Impl",
+-                "kotlin/jvm/internal/MutablePropertyReference1Impl",
+-                "kotlin/jvm/internal/MutablePropertyReference2Impl",
+-            )
+     }
+ 
+     var className: String? = null
+-    private var propertyReferenceImpl = false
++    internal var topLevelAlias: ((String, KotlinAliasReference) -> String)? = null
++    private var referenceClass: String? = null
+ 
+     override fun visit(
+         version: Int,
+@@ -61,7 +57,7 @@ class KotlinMetadataRemappingClassVisitor(
+         interfaces: Array<out String>?,
+     ) {
+         this.className = name
+-        this.propertyReferenceImpl = superName in KOTLIN_PROPERTY_REFERENCE_IMPLS
++        referenceClass = superName?.takeIf(callables::isReference)
+         super.visit(version, access, name, signature, superName, interfaces)
+     }
+ 
+@@ -73,7 +69,13 @@ class KotlinMetadataRemappingClassVisitor(
+ 
+         if (descriptor == ANNOTATION_DESCRIPTOR && result != null) {
+             try {
+-                result = KotlinClassMetadataRemappingAnnotationVisitor(remapper, result, className)
++                val owner = requireNotNull(className)
++                result =
++                    KotlinClassMetadataRemappingAnnotationVisitor(remapper, result, owner).apply {
++                        onMetadata = { callables.declareLocals(owner, it) }
++                        fieldOwner = callables::fieldOwner
++                        topLevelAlias = this@KotlinMetadataRemappingClassVisitor.topLevelAlias
++                    }
+             } catch (e: Exception) {
+                 throw RuntimeException("Failed to remap Kotlin metadata annotation in class $className", e)
+             }
+@@ -88,44 +90,29 @@ class KotlinMetadataRemappingClassVisitor(
+         descriptor: String?,
+         signature: String?,
+         exceptions: Array<out String>?,
+-    ): MethodVisitor {
+-        val next = super.visitMethod(access, name, descriptor, signature, exceptions)
+-
+-        if (!propertyReferenceImpl || name != "<init>") {
+-            return next
+-        }
+-
+-        return object : MethodVisitor(api, next) {
+-            override fun visitLdcInsn(value: Any?) {
+-                if (value is String) {
+-                    remapPropertyReferenceSignature(value)?.let {
+-                        super.visitLdcInsn(it)
+-                        return
+-                    }
++    ): MethodVisitor? {
++        val next = super.visitMethod(access, name, descriptor, signature, exceptions) ?: return null
++        if (className?.startsWith("kotlin/jvm/internal/") == true) return next
++
++        // 普通方法只缓冲当前方法体。SAM 包装器的引用构造器也可能位于 getFunctionDelegate 等非构造方法中。
++        return object : MethodNode(Opcodes.ASM9, access, name, descriptor, signature, exceptions) {
++            override fun visitEnd() {
++                if (referenceClass?.contains("PropertyReference") == true) {
++                    callables.deferPropertyMethod(this, next)
++                    return
+                 }
+-
+-                super.visitLdcInsn(value)
++                callables.remapConstructors(requireNotNull(className), this)
++                if (referenceClass != null && callables.deferGetter(this, next)) return
++                accept(next)
+             }
+         }
+     }
+ 
++    override fun visitEnd() {
++        referenceClass?.let { callables.finish(requireNotNull(className), it) }
++        super.visitEnd()
++    }
++
+     @VisibleForTesting
+     fun getRuntimeKotlinVersion(): String = KotlinVersion.CURRENT.toString()
+-
+-    private fun remapPropertyReferenceSignature(signature: String): String? {
+-        val descriptorStart = signature.indexOf('(')
+-
+-        if (descriptorStart <= 0) {
+-            return null
+-        }
+-
+-        val methodDescriptor = signature.substring(descriptorStart)
+-
+-        return try {
+-            Type.getMethodType(methodDescriptor)
+-            signature.substring(0, descriptorStart) + remapper.mapMethodDesc(methodDescriptor)
+-        } catch (_: IllegalArgumentException) {
+-            null
+-        }
+-    }
+ }
+diff --git a/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinMetadataTinyRemapperExtensionImpl.kt b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinMetadataTinyRemapperExtensionImpl.kt
+index 924cd00a..b8bf9921 100644
+--- a/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinMetadataTinyRemapperExtensionImpl.kt
++++ b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinMetadataTinyRemapperExtensionImpl.kt
+@@ -25,17 +25,35 @@
+ package net.fabricmc.loom.kotlin.remapping
+ 
+ import net.fabricmc.loom.util.kotlin.KotlinMetadataTinyRemapperExtension
++import net.fabricmc.tinyremapper.OutputConsumerPath
+ import net.fabricmc.tinyremapper.TinyRemapper
+ import net.fabricmc.tinyremapper.api.TrClass
+ import org.objectweb.asm.ClassVisitor
++import java.nio.file.Path
++
++/** 保留已有单例入口，单独提供 SPI 所需的公开无参构造器。 */
++class KotlinMetadataTinyRemapperProvider : KotlinMetadataTinyRemapperExtension by KotlinMetadataTinyRemapperExtensionImpl
+ 
+ object KotlinMetadataTinyRemapperExtensionImpl : KotlinMetadataTinyRemapperExtension {
++    override fun moduleRemapper(inputRoot: Path): OutputConsumerPath.ResourceRemapper = KotlinModuleResourceRemapper(inputRoot)
++
+     override fun insertApplyVisitor(
+         cls: TrClass,
+         next: ClassVisitor?,
+     ): ClassVisitor = KotlinMetadataRemappingClassVisitor(cls.environment.remapper, next)
+ 
+     override fun attach(builder: TinyRemapper.Builder) {
+-        builder.extraPreApplyVisitor(this)
++        val declarations = KotlinCallableDeclarations()
++        builder.extraAnalyzeVisitor(declarations)
++        builder.extraPreApplyVisitor { cls, next ->
++            val environment = cls.environment
++            KotlinMetadataRemappingClassVisitor(
++                environment.remapper,
++                next,
++                KotlinCallableReferences(environment.remapper, environment, declarations),
++            ).apply {
++                topLevelAlias = { owner, reference -> declarations.topLevelAlias(environment, owner, reference) }
++            }
++        }
+     }
+ }
+diff --git a/src/test/groovy/net/fabricmc/loom/test/unit/kotlin/KotlinRemapperClassloaderTest.groovy b/src/test/groovy/net/fabricmc/loom/test/unit/kotlin/KotlinRemapperClassloaderTest.groovy
+index 2c938ae9..fd2561d5 100644
+--- a/src/test/groovy/net/fabricmc/loom/test/unit/kotlin/KotlinRemapperClassloaderTest.groovy
++++ b/src/test/groovy/net/fabricmc/loom/test/unit/kotlin/KotlinRemapperClassloaderTest.groovy
+@@ -48,6 +48,7 @@ class KotlinRemapperClassloaderTest extends Specification {
+ 		def mockRemapper = Mock(TrRemapper)
+ 
+ 		mockRemapper.map(_) >> { args -> args[0] }
++		mockRemapper.mapMethodName(_, _, _) >> { args -> args[1] }
+ 		mockRemapper.mapMethodDesc(_) >> { args -> args[0] }
+ 
+ 		mockEnv.remapper >> mockRemapper
+@@ -64,6 +65,8 @@ class KotlinRemapperClassloaderTest extends Specification {
+ 		then:
+ 		extension != null
+ 		visitor != null
++		extension.class.classLoader == classLoader
++		visitor.class.classLoader == classLoader
+ 
+ 		// Ensure that the visitor is using the kotlin version specified on the classpath.
+ 		visitor.runtimeKotlinVersion == KOTLIN_VERSION
+diff --git a/src/test/groovy/net/fabricmc/loom/test/unit/pipeline/RemapMinecraftTaskRegistryTest.groovy b/src/test/groovy/net/fabricmc/loom/test/unit/pipeline/RemapMinecraftTaskRegistryTest.groovy
+index 3cf516e9..11641d3c 100644
+--- a/src/test/groovy/net/fabricmc/loom/test/unit/pipeline/RemapMinecraftTaskRegistryTest.groovy
++++ b/src/test/groovy/net/fabricmc/loom/test/unit/pipeline/RemapMinecraftTaskRegistryTest.groovy
+@@ -34,8 +34,11 @@ import org.gradle.api.tasks.TaskProvider
+ import org.gradle.testfixtures.ProjectBuilder
+ import spock.lang.Specification
+ 
++import net.fabricmc.loom.configuration.mods.ArtifactMetadata.MixinRemapType
++import net.fabricmc.loom.configuration.mods.dependency.ModDependencyOptions
+ import net.fabricmc.loom.pipeline.RemapMinecraftTask
+ import net.fabricmc.loom.pipeline.RemapMinecraftTaskRegistry
++import net.fabricmc.loom.util.CacheKey
+ 
+ /**
+  * 「同一个产物路径，同一构建内只有一个生产者任务」的登记语义.
+@@ -210,6 +213,49 @@ class RemapMinecraftTaskRegistryTest extends Specification {
+ 		!subProject.getTasks().getNames().contains("remapModsSub")
+ 	}
+ 
++	def "依赖 Kotlin 声明的产物按项目和批次在本地隔离，同批次仍复用且制品键可迁移"() {
++		given:
++		def cache = rootProject.projectDir.toPath().resolve("remapped_mods")
++		def input = cache.resolve("A.jar")
++		def neighbor = cache.resolve("B.jar")
++		def context = [platform: "fabric", kotlinVersion: "2.3.21"]
++		def options = { Project project, List<Path> inputs, Map<String, String> identity ->
++			CacheKey.create(project, ModDependencyOptions) {
++				it.mappings.set("same")
++				it.inlineRefmap.set(false)
++				it.configureRemapContext(identity, project.path, inputs)
++			}
++		}
++		def first = options(rootProject, [input], context)
++		def second = options(subProject, [input], context)
++		def variant = options(rootProject, [input, neighbor], context)
++		def key = first.artifactKey(MixinRemapType.MIXIN)
++		def output = { ModDependencyOptions scope ->
++			scope.outputRoot(cache).resolve("remapped/example/A-${key}.jar")
++		}
++		def rootOutput = output(first)
++		def subOutput = output(second)
++		def variantOutput = output(variant)
++
++		when:
++		def primary = claimBatch(rootProject, [rootOutput], context, "remapFirst")
++		def another = claimBatch(subProject, [subOutput], context, "remapSecond")
++		def next = claimBatch(rootProject, [variantOutput], context, "remapVariant")
++		def repeated = claimBatch(rootProject, [output(options(rootProject, [input], context))], context, "remapRepeated")
++
++		then:
++		primary[rootOutput].taskPath() == ":remapFirst"
++		another[subOutput].taskPath() == ":sub:remapSecond"
++		next[variantOutput].taskPath() == ":remapVariant"
++		repeated[rootOutput].taskPath() == primary[rootOutput].taskPath()
++		!rootProject.tasks.names.contains("remapRepeated")
++		variantOutput != output(options(rootProject, [neighbor, input], context))
++		key == second.artifactKey(MixinRemapType.MIXIN)
++		first.outputRoot(cache).relativize(rootOutput) == second.outputRoot(cache).relativize(subOutput)
++		options(rootProject, [input], [kotlinVersion: ""]).outputRoot(cache) == cache
++		options(subProject, [input], [kotlinVersion: ""]).outputRoot(cache) == cache
++	}
++
+ 	/** 共享仓库里的一条产物路径. */
+ 	private Path art(String fileName) {
+ 		rootProject.projectDir.toPath().resolve("remapped_mods/remapped/net/fabricmc/${fileName}")
+diff --git a/src/main/java/net/fabricmc/loom/util/kotlin/KotlinModuleIndex.java b/src/main/java/net/fabricmc/loom/util/kotlin/KotlinModuleIndex.java
+new file mode 100644
+index 00000000..d9dfaaed
+--- /dev/null
++++ b/src/main/java/net/fabricmc/loom/util/kotlin/KotlinModuleIndex.java
+@@ -0,0 +1,307 @@
++/*
++ * This file is part of fabric-loom, licensed under the MIT License (MIT).
++ *
++ * Copyright (c) 2026 FabricMC
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++package net.fabricmc.loom.util.kotlin;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.TreeMap;
++
++import com.google.protobuf.CodedInputStream;
++import com.google.protobuf.CodedOutputStream;
++import com.google.protobuf.WireFormat;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * 按 jvm_module.proto 的位置关系处理 JVM 文件索引。拆分还会在非 Kotlin 工程中执行，
++ * 因此这里仅依赖 protobuf。版本头、严格标志、注解和其他模块字段保留原始字节。
++ */
++public final class KotlinModuleIndex {
++	private final byte[] metadata;
++	private final List<Part> parts;
++
++	public record Part(String logicalPackage, String owner, @Nullable String facade) {
++		public Part {
++			checkOwner(owner);
++
++			if (facade != null) {
++				checkOwner(facade);
++
++				if (owner.equals(facade) || !packageName(owner).equals(packageName(facade))) {
++					throw new IllegalArgumentException("Kotlin 多文件门面位置错误：" + owner + " -> " + facade);
++				}
++			}
++		}
++
++		private static void checkOwner(String name) {
++			if (name.isEmpty() || name.contains(".") || name.contains("\\") || name.contains(":")
++					|| name.startsWith("/") || name.contains("//") || name.endsWith("/")) {
++				throw new IllegalArgumentException("非法 Kotlin 模块宿主：" + name);
++			}
++		}
++	}
++
++	private KotlinModuleIndex(byte[] metadata, List<Part> parts) {
++		this.metadata = metadata;
++		this.parts = List.copyOf(parts);
++	}
++
++	public List<Part> parts() {
++		return parts;
++	}
++
++	public static KotlinModuleIndex read(byte[] bytes) throws IOException {
++		final ByteBuffer header = ByteBuffer.wrap(bytes);
++
++		if (bytes.length < 12) {
++			throw new IOException("Kotlin 模块版本头损坏");
++		}
++
++		final int count = header.getInt();
++
++		if (count < 2 || count > header.remaining() / Integer.BYTES) {
++			throw new IOException("Kotlin 模块版本长度非法：" + count);
++		}
++
++		final int major = header.getInt();
++		final int minor = header.getInt();
++		final int flags = major > 1 || major == 1 && minor >= 4 ? 1 : 0;
++		final int size = (count + 1 + flags) * Integer.BYTES;
++		final CodedInputStream input = CodedInputStream.newInstance(bytes);
++		input.skipRawBytes(size);
++		final ByteArrayOutputStream metadata = new ByteArrayOutputStream();
++		metadata.write(bytes, 0, size);
++		final List<byte[]> rows = new ArrayList<>();
++		final List<String> packages = new ArrayList<>();
++
++		while (!input.isAtEnd()) {
++			final int start = input.getTotalBytesRead();
++			final int tag = input.readTag();
++			final int field = WireFormat.getTagFieldNumber(tag);
++
++			if (field == 1 || field == 3) {
++				requireBytes(tag);
++
++				if (field == 1) {
++					rows.add(input.readByteArray());
++				} else {
++					packages.add(input.readStringRequireUtf8());
++				}
++			} else {
++				if (!input.skipField(tag)) {
++					throw new IOException("Kotlin 模块字段错误：" + tag);
++				}
++
++				metadata.write(bytes, start, input.getTotalBytesRead() - start);
++			}
++		}
++
++		final List<Part> parts = new ArrayList<>();
++		final Set<String> owners = new HashSet<>();
++
++		for (byte[] row : rows) {
++			readPackage(CodedInputStream.newInstance(row), packages, parts);
++		}
++
++		for (Part part : parts) {
++			if (!owners.add(part.owner())) {
++				throw new IOException("Kotlin 模块宿主重复：" + part.owner());
++			}
++		}
++
++		return new KotlinModuleIndex(metadata.toByteArray(), parts);
++	}
++
++	private static void requireBytes(int tag) throws IOException {
++		if (WireFormat.getTagWireType(tag) != WireFormat.WIRETYPE_LENGTH_DELIMITED) {
++			throw new IOException("Kotlin 模块名称或消息格式错误：" + tag);
++		}
++	}
++
++	private static void readPackage(CodedInputStream input, List<String> packages, List<Part> result) throws IOException {
++		String logical = null;
++		final List<String> local = new ArrayList<>();
++		final List<String> other = new ArrayList<>();
++		final List<String> facades = new ArrayList<>();
++		final List<Integer> localIds = new ArrayList<>();
++		final List<Integer> otherIds = new ArrayList<>();
++		final List<Integer> packageIds = new ArrayList<>();
++
++		while (!input.isAtEnd()) {
++			final int tag = input.readTag();
++			final int field = WireFormat.getTagFieldNumber(tag);
++
++			switch (field) {
++			case 1 -> {
++				requireBytes(tag);
++
++				if (logical != null) {
++					throw new IOException("Kotlin 模块重复声明逻辑包");
++				}
++
++				logical = input.readStringRequireUtf8();
++			}
++			case 2, 4, 5 -> {
++				requireBytes(tag);
++				final String name = input.readStringRequireUtf8();
++
++				if (name.isEmpty() || name.contains("/") || name.contains(".")) {
++					throw new IOException("Kotlin 模块短名错误：" + name);
++				}
++
++				(field == 2 ? local : field == 4 ? facades : other).add(name);
++			}
++			case 3, 6, 7 -> {
++				final List<Integer> ids = field == 3 ? localIds : field == 6 ? packageIds : otherIds;
++
++				if (WireFormat.getTagWireType(tag) == WireFormat.WIRETYPE_VARINT) {
++					ids.add(readId(input));
++				} else {
++					requireBytes(tag);
++					final int limit = input.pushLimit(readId(input));
++
++					while (!input.isAtEnd()) {
++						ids.add(readId(input));
++					}
++
++					input.popLimit(limit);
++				}
++			}
++			default -> throw new IOException("Kotlin 模块含无法保留的包索引字段：" + field);
++			}
++		}
++
++		if (logical == null || localIds.size() > local.size() || otherIds.size() > other.size()
++				|| packageIds.size() > other.size() || other.isEmpty() != packageIds.isEmpty()) {
++			throw new IOException("Kotlin 模块包或门面编号不完整：" + logical);
++		}
++
++		for (int i = 0; i < local.size(); i++) {
++			result.add(part(logical, logical, local.get(i), localIds, facades, i));
++		}
++
++		for (int i = 0; i < other.size(); i++) {
++			// 序列尾部连续相同的包号可以省略。
++			final int id = packageIds.get(Math.min(i, packageIds.size() - 1));
++
++			if (id >= packages.size()) {
++				throw new IOException("Kotlin 模块 JVM 包号越界：" + id);
++			}
++
++			result.add(part(logical, packages.get(id), other.get(i), otherIds, facades, i));
++		}
++	}
++
++	private static int readId(CodedInputStream input) throws IOException {
++		final long value = input.readUInt64();
++
++		if (value < 0 || value > Integer.MAX_VALUE) {
++			throw new IOException("Kotlin 模块索引编号非法：" + value);
++		}
++
++		return (int) value;
++	}
++
++	private static Part part(String logical, String physical, String name, List<Integer> ids, List<String> facades, int index) throws IOException {
++		final String prefix = physical.isEmpty() ? "" : physical.replace('.', '/') + "/";
++		final int id = index < ids.size() ? ids.get(index) : 0;
++
++		if (id > facades.size()) {
++			throw new IOException("Kotlin 模块门面编号越界：" + id);
++		}
++
++		return new Part(logical, prefix + name, id == 0 ? null : prefix + facades.get(id - 1));
++	}
++
++	/** 同一逻辑包内分别写两组 JVM 宿主；单文件的门面号为零，不得使后续行左移。 */
++	public byte[] write(List<Part> selected) throws IOException {
++		final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
++		bytes.write(metadata);
++		final CodedOutputStream output = CodedOutputStream.newInstance(bytes);
++		final Map<String, List<Part>> groups = new TreeMap<>();
++		final Map<String, Integer> packages = new LinkedHashMap<>();
++
++		for (Part part : selected) {
++			groups.computeIfAbsent(part.logicalPackage(), ignored -> new ArrayList<>()).add(part);
++		}
++
++		for (Map.Entry<String, List<Part>> group : groups.entrySet()) {
++			final ByteArrayOutputStream row = new ByteArrayOutputStream();
++			final CodedOutputStream fields = CodedOutputStream.newInstance(row);
++			final Map<String, Integer> facades = new LinkedHashMap<>();
++			fields.writeString(1, group.getKey());
++
++			for (Part part : group.getValue()) {
++				final String physical = packageName(part.owner());
++				final boolean local = group.getKey().equals(physical);
++				fields.writeString(local ? 2 : 5, simpleName(part.owner()));
++
++				if (!local) {
++					fields.writeUInt32(6, packages.computeIfAbsent(physical, ignored -> packages.size()));
++				}
++
++				final String facade = part.facade();
++				final int id = facade == null ? 0 : facades.computeIfAbsent(simpleName(facade), ignored -> facades.size() + 1);
++				fields.writeUInt32(local ? 3 : 7, id);
++			}
++
++			for (String facade : facades.keySet()) {
++				fields.writeString(4, facade);
++			}
++
++			fields.flush();
++			output.writeByteArray(1, row.toByteArray());
++		}
++
++		for (String pkg : packages.keySet()) {
++			output.writeString(3, pkg);
++		}
++
++		output.flush();
++		final byte[] result = bytes.toByteArray();
++		final List<Part> actual = read(result).parts();
++
++		if (actual.size() != selected.size() || !new HashSet<>(actual).equals(new HashSet<>(selected))) {
++			throw new IOException("Kotlin 模块写回后归属发生变化");
++		}
++
++		return result;
++	}
++
++	private static String packageName(String owner) {
++		final int index = owner.lastIndexOf('/');
++		return index < 0 ? "" : owner.substring(0, index).replace('/', '.');
++	}
++
++	private static String simpleName(String owner) {
++		return owner.substring(owner.lastIndexOf('/') + 1);
++	}
++}
+diff --git a/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinCallableDeclarations.kt b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinCallableDeclarations.kt
+new file mode 100644
+index 00000000..8a20698c
+--- /dev/null
++++ b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinCallableDeclarations.kt
+@@ -0,0 +1,427 @@
++/*
++ * This file is part of fabric-loom, licensed under the MIT License (MIT).
++ *
++ * Copyright (c) 2022-2023 FabricMC
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++package net.fabricmc.loom.kotlin.remapping
++
++import net.fabricmc.tinyremapper.InputTag
++import net.fabricmc.tinyremapper.TinyRemapper
++import net.fabricmc.tinyremapper.api.TrEnvironment
++import net.fabricmc.tinyremapper.api.TrField
++import org.objectweb.asm.AnnotationVisitor
++import org.objectweb.asm.ClassVisitor
++import org.objectweb.asm.Opcodes
++import org.objectweb.asm.tree.AnnotationNode
++import org.objectweb.asm.tree.FieldInsnNode
++import org.objectweb.asm.tree.MethodInsnNode
++import org.objectweb.asm.tree.MethodNode
++import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.ConcurrentSkipListMap
++import kotlin.metadata.KmClassifier
++import kotlin.metadata.KmDeclarationContainer
++import kotlin.metadata.KmType
++import kotlin.metadata.KmTypeAlias
++import kotlin.metadata.KmTypeProjection
++import kotlin.metadata.KmVariance
++import kotlin.metadata.Visibility
++import kotlin.metadata.isDefinitelyNonNull
++import kotlin.metadata.isNullable
++import kotlin.metadata.isSuspend
++import kotlin.metadata.jvm.JvmFieldSignature
++import kotlin.metadata.jvm.JvmMethodSignature
++import kotlin.metadata.jvm.KotlinClassMetadata
++import kotlin.metadata.jvm.fieldSignature
++import kotlin.metadata.jvm.getterSignature
++import kotlin.metadata.jvm.localDelegatedProperties
++import kotlin.metadata.jvm.signature
++import kotlin.metadata.visibility
++
++/**
++ * TinyRemapper 不保留类路径上的方法体，也会在写出后释放输入字节。
++ * 各构建器在分析阶段独立收集原始 Kotlin 注解，按多版本归档和输入优先级查找，按需解码。
++ */
++internal class KotlinCallableDeclarations : TinyRemapper.AnalyzeVisitorProvider {
++    private class Source(
++        val input: Boolean,
++        private val header: Metadata?,
++        val outer: String?,
++        val file: String?,
++        private val ambiguous: Boolean = false,
++    ) {
++        val metadata by lazy { header?.let { KotlinClassMetadata.readLenient(it) } }
++
++        // 分析回调没有类路径顺序。同级定义只有在可观察的 Kotlin 声明一致时才能复用。
++        // 延迟到查找时报告歧义，避免尚未到达的高优先级输入因分析线程顺序不同而失败。
++        fun merge(other: Source): Source =
++            when {
++                input != other.input -> if (input) this else other
++                ambiguous || other.ambiguous -> Source(input, null, null, null, true)
++                outer == other.outer && header == other.header ->
++                    if (file == other.file) this else Source(input, header, outer, null)
++                else -> Source(input, null, null, null, true)
++            }
++
++        fun aliasPackage(owner: String): String? =
++            when (header?.kind) {
++                KotlinClassMetadata.FILE_FACADE_KIND, KotlinClassMetadata.MULTI_FILE_CLASS_PART_KIND ->
++                    targetPackage(owner)
++                else -> null
++            }
++
++        fun targetPackage(owner: String): String =
++            requireNotNull(header).packageName.replace('.', '/').ifEmpty { owner.substringBeforeLast('/', "") }
++
++        fun resolved(
++            owner: String,
++            version: Int,
++        ): Source {
++            require(!ambiguous) { "同级 Kotlin 声明冲突：$owner，归档版本 $version" }
++            return this
++        }
++    }
++
++    private val versions = ConcurrentSkipListMap<Int, ConcurrentHashMap<String, Source>>()
++    private val fileOwners = ConcurrentHashMap<String, MutableSet<String>>()
++
++    @Deprecated("兼容 TinyRemapper 的三参数分析接口")
++    override fun insertAnalyzeVisitor(
++        mrjVersion: Int,
++        className: String,
++        next: ClassVisitor?,
++    ): ClassVisitor = insertAnalyzeVisitor(true, mrjVersion, className, next, null)
++
++    override fun insertAnalyzeVisitor(
++        isInput: Boolean,
++        mrjVersion: Int,
++        className: String,
++        next: ClassVisitor?,
++        inputTags: Array<out InputTag>?,
++    ): ClassVisitor =
++        object : ClassVisitor(Opcodes.ASM9, next) {
++            private var annotation: AnnotationNode? = null
++            private var outer: String? = null
++            private var sourceFile: String? = null
++
++            override fun visitSource(
++                source: String?,
++                debug: String?,
++            ) {
++                sourceFile = source
++                super.visitSource(source, debug)
++            }
++
++            override fun visitInnerClass(
++                name: String,
++                outerName: String?,
++                innerName: String?,
++                access: Int,
++            ) {
++                if (name == className) outer = outerName
++                super.visitInnerClass(name, outerName, innerName, access)
++            }
++
++            override fun visitAnnotation(
++                descriptor: String,
++                visible: Boolean,
++            ): AnnotationVisitor? {
++                val delegate = super.visitAnnotation(descriptor, visible)
++                if (descriptor != KotlinMetadataRemappingClassVisitor.ANNOTATION_DESCRIPTOR) return delegate
++                return object : AnnotationNode(Opcodes.ASM9, descriptor) {
++                    override fun visitEnd() {
++                        super.visitEnd()
++                        if (delegate != null) accept(delegate)
++                    }
++                }.also { annotation = it }
++            }
++
++            override fun visitEnd() {
++                val source = Source(isInput, annotation?.readKotlinHeader(), outer, sourceFile)
++                versions.computeIfAbsent(mrjVersion) { ConcurrentHashMap() }.merge(className, source, Source::merge)
++                source.aliasPackage(className)?.let { pkg ->
++                    fileOwners.computeIfAbsent(pkg) { ConcurrentHashMap.newKeySet() }.add(className)
++                }
++                super.visitEnd()
++            }
++        }
++
++    private fun source(
++        environment: TrEnvironment,
++        owner: String,
++    ): Source? {
++        for ((version, classes) in versions.headMap(environment.mrjVersion, true).descendingMap()) {
++            classes[owner]?.let { return it.resolved(owner, version) }
++        }
++        return null
++    }
++
++    fun localProperty(
++        environment: TrEnvironment,
++        owner: String,
++        index: Int,
++    ): String? = source(environment, owner)?.metadata?.localPropertyName(index)
++
++    /** 顶层别名没有对应的 JVM 类，只有声明它的文件门面或部件能决定迁移后的逻辑包。 */
++    fun topLevelAlias(
++        environment: TrEnvironment,
++        caller: String,
++        reference: KotlinAliasReference,
++    ): String {
++        val name = reference.name
++        val pkg = name.substringBeforeLast('/', "")
++        val simple = name.substringAfterLast('/')
++        val hosts = fileOwners[pkg] ?: return name
++        if (hosts.none { environment.remapper.mapType(it).substringBeforeLast('/', "") != pkg }) return name
++        val use = source(environment, caller)
++        val visible = mutableSetOf<String>()
++        val inputs = mutableSetOf<String>()
++        var found = false
++        for (host in hosts) {
++            val declaration = source(environment, host) ?: continue
++            // 索引记录所有版本的宿主。只采纳当前实际生效的那份声明。
++            if (declaration.aliasPackage(host) != pkg) continue
++            val aliases =
++                when (val metadata = declaration.metadata) {
++                    is KotlinClassMetadata.FileFacade -> metadata.kmPackage.typeAliases
++                    is KotlinClassMetadata.MultiFileClassPart -> metadata.kmPackage.typeAliases
++                    else -> continue
++                }
++            for (alias in aliases) {
++                if (alias.name != simple) continue
++                if (alias.visibility == Visibility.PRIVATE || alias.visibility == Visibility.PRIVATE_TO_THIS) {
++                    if (use == null || use.input != declaration.input) continue
++                    if (use.file != null && declaration.file != null && use.file != declaration.file) continue
++                }
++                found = true
++                if (!reference.matches(alias)) continue
++                val target = declaration.targetPackage(environment.remapper.mapType(host))
++                val mapped = if (target.isEmpty()) simple else "$target/$simple"
++                if (host == caller) return mapped
++                if (declaration.input) inputs.add(mapped)
++                visible.add(mapped)
++            }
++        }
++        if (!found) return name
++        val targets = inputs.ifEmpty { visible }
++        return requireNotNull(targets.singleOrNull()) { "Kotlin 别名迁移目标不唯一：$caller -> $name，候选 $targets" }
++    }
++
++    /** 伴生属性可存放在直接外层类，多文件部件的常量可存放在门面。字段不参与虚方法覆写。 */
++    fun fieldOwner(
++        environment: TrEnvironment,
++        owner: String,
++        signature: JvmFieldSignature,
++    ): String {
++        if (environment.getField(owner, signature.name, signature.descriptor) != null) return owner
++        val original = source(environment, owner) ?: return owner
++        val part = original.metadata as? KotlinClassMetadata.MultiFileClassPart
++        val host = part?.facadeClassName ?: original.outer ?: return owner
++        val field = environment.getField(host, signature.name, signature.descriptor) ?: return owner
++        if (part != null) {
++            val facade = source(environment, host)?.metadata as? KotlinClassMetadata.MultiFileClassFacade
++            require(field.isStatic && facade?.partClassNames?.count { it == owner } == 1) {
++                "多文件字段与门面归属不符：$owner -> $host.$signature"
++            }
++        }
++        return host
++    }
++
++    private fun containers(
++        environment: TrEnvironment,
++        owner: String,
++    ): List<KmDeclarationContainer> =
++        when (val header = source(environment, owner)?.metadata) {
++            is KotlinClassMetadata.Class -> listOf(header.kmClass)
++            is KotlinClassMetadata.FileFacade -> listOf(header.kmPackage)
++            is KotlinClassMetadata.MultiFileClassPart -> listOf(header.kmPackage)
++            is KotlinClassMetadata.MultiFileClassFacade ->
++                header.partClassNames.map { part ->
++                    val declaration = source(environment, part)?.metadata
++                    require(declaration is KotlinClassMetadata.MultiFileClassPart && declaration.facadeClassName == owner) {
++                        "多文件部件与门面归属不符：$owner -> $part"
++                    }
++                    declaration.kmPackage
++                }
++            else -> emptyList()
++        }
++
++    internal data class FieldTarget(
++        val declaration: TrField,
++        val kotlinName: String?,
++    )
++
++    /** 字段和方法可能同名同型。有实际 get 入口时优先按读指令区分，禁止私有同名方法抢占字段。 */
++    fun field(
++        environment: TrEnvironment,
++        owner: String,
++        signature: JvmMethodSignature,
++        logical: String?,
++        readers: List<MethodNode>,
++    ): FieldTarget? {
++        if (!signature.descriptor.startsWith("()") || signature.descriptor == "()V") return null
++        val type = environment.getClass(owner) ?: return null
++        val getter = type.resolveMethod(signature.name, signature.descriptor)
++        if (logical == null) {
++            // 动态名称只能依据真实方法绑定，不能从虚拟 getter 名逆推字段。
++            require(getter != null) { "动态属性名缺少可绑定的 JVM 方法：$owner.$signature" }
++            return null
++        }
++        val descriptor = signature.descriptor.substring(2)
++        fun backingField(declaring: String) =
++            containers(environment, declaring)
++                .flatMap { it.properties }
++                .singleOrNull {
++                    val field = it.fieldSignature
++                    it.getterSignature == null && field != null && field.descriptor == descriptor &&
++                        getterName(field.name) == signature.name && it.name == logical
++                }
++
++        val property = backingField(owner)
++        val fieldName = property?.fieldSignature?.name ?: logical
++        if (getterName(fieldName) != signature.name) return null
++        val field =
++            if (property == null) {
++                type.resolveField(fieldName, descriptor)
++            } else {
++                val host = fieldOwner(environment, owner, requireNotNull(property.fieldSignature))
++                environment.getField(host, fieldName, descriptor)
++            } ?: return null
++        if (field.desc != descriptor || field.isPrivate && field.owner.name != owner && property == null) return null
++        if (getter != null) {
++            var readsField = false
++            var callsGetter = false
++            for (method in readers) {
++                for (instruction in method.instructions) {
++                    when (instruction) {
++                        is FieldInsnNode -> {
++                            if (instruction.opcode != Opcodes.GETFIELD && instruction.opcode != Opcodes.GETSTATIC) continue
++                            if (instruction.name != field.name || instruction.desc != descriptor) continue
++                            val host = environment.getClass(instruction.owner)
++                            if (host?.resolveField(instruction.name, descriptor) == field) readsField = true
++                        }
++                        is MethodInsnNode -> {
++                            if (instruction.name != signature.name || instruction.desc != signature.descriptor) continue
++                            val host = environment.getClass(instruction.owner)
++                            if (host?.resolveMethod(instruction.name, instruction.desc) == getter) callsGetter = true
++                        }
++                    }
++                }
++            }
++            require(!(readsField && callsGetter)) { "属性同时访问同名字段和方法：$owner.$signature" }
++            if (callsGetter) return null
++            if (!readsField && property == null) {
++                require(readers.isEmpty()) { "属性分派入口没有访问目标字段或方法：$owner.$signature" }
++                // 普通工厂没有 get 方法体。可见的 Java 访问器优先，私有同名方法不能遮蔽公开字段。
++                if (!getter.isPrivate) return null
++                require(!field.isPrivate) { "属性字段和方法均不可访问：$owner.$signature" }
++            }
++        }
++        val declaration = property ?: backingField(field.owner.name)
++        return FieldTarget(field, declaration?.name)
++    }
++
++    fun logicalName(
++        environment: TrEnvironment,
++        owner: String,
++        signature: JvmMethodSignature,
++        property: Boolean,
++    ): String? {
++        val declaring = environment.getClass(owner)?.resolveMethod(signature.name, signature.descriptor)?.owner?.name ?: owner
++        val candidates = containers(environment, declaring)
++        val names = candidates.flatMap { it.names(signature, property) }.distinct()
++        require(names.size <= 1) { "Kotlin 引用对应多个声明：$owner.$signature -> $names" }
++        return names.singleOrNull()
++    }
++
++    private fun KmDeclarationContainer.names(
++        signature: JvmMethodSignature,
++        property: Boolean,
++    ): List<String> =
++        if (property) {
++            properties.filter { it.getterSignature == signature }.map { it.name }
++        } else {
++            functions.filter { it.signature == signature }.map { it.name }
++        }
++}
++
++/** 类型别名的声明与使用点均在改名前核对。形参编号只在声明的作用域内进行一次代入。 */
++internal class KotlinAliasReference(
++    val name: String,
++    private val use: KmType,
++    private val expansion: KmType?,
++) {
++    fun matches(alias: KmTypeAlias): Boolean {
++        if (alias.typeParameters.size != use.arguments.size) return false
++        val actual = expansion ?: return true
++        val arguments = alias.typeParameters.map { it.id }.zip(use.arguments).toMap()
++        return matchesType(alias.expandedType, actual, arguments, use.isNullable)
++    }
++
++    private fun matchesType(
++        template: KmType?,
++        actual: KmType?,
++        arguments: Map<Int, KmTypeProjection>,
++        nullable: Boolean = false,
++    ): Boolean {
++        if (template == null || actual == null) return template == actual
++        val parameter = template.classifier as? KmClassifier.TypeParameter
++        val bound = parameter?.let { arguments[it.id] }
++        if (bound != null) return matchesType(bound.type, actual, emptyMap(), nullable || template.isNullable)
++        if (template.classifier != actual.classifier || (nullable || template.isNullable) != actual.isNullable ||
++            template.isSuspend != actual.isSuspend || template.isDefinitelyNonNull != actual.isDefinitelyNonNull ||
++            template.arguments.size != actual.arguments.size ||
++            !matchesType(template.outerType, actual.outerType, arguments) ||
++            !matchesType(template.flexibleTypeUpperBound?.type, actual.flexibleTypeUpperBound?.type, arguments)
++        ) {
++            return false
++        }
++        return template.arguments.indices.all { index ->
++            val original = template.arguments[index]
++            val target = actual.arguments[index]
++            val id = original.type?.classifier as? KmClassifier.TypeParameter
++            val substituted = id?.let { arguments[it.id] }
++            val variance = if (substituted != null && original.variance == KmVariance.INVARIANT) substituted.variance else original.variance
++            variance == target.variance &&
++                if (substituted == null) {
++                    matchesType(original.type, target.type, arguments)
++                } else {
++                    matchesType(substituted.type, target.type, emptyMap(), original.type?.isNullable == true)
++                }
++        }
++    }
++}
++
++/** 与 Kotlin JVM ABI 的 getter 规则一致，仅大写首个 ASCII 小写字母。 */
++internal fun getterName(field: String): String =
++    if (field.startsWith("is") && field.length > 2 && field[2] !in 'a'..'z') {
++        field
++    } else {
++        "get" + field.replaceFirstChar { if (it in 'a'..'z') it.uppercaseChar() else it }
++    }
++
++internal fun KotlinClassMetadata.localPropertyName(index: Int): String? =
++    when (this) {
++        is KotlinClassMetadata.Class -> kmClass.localDelegatedProperties
++        is KotlinClassMetadata.FileFacade -> kmPackage.localDelegatedProperties
++        is KotlinClassMetadata.MultiFileClassPart -> kmPackage.localDelegatedProperties
++        else -> emptyList()
++    }.getOrNull(index)?.name
+diff --git a/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinCallableReferences.kt b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinCallableReferences.kt
+new file mode 100644
+index 00000000..563fcfb1
+--- /dev/null
++++ b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinCallableReferences.kt
+@@ -0,0 +1,399 @@
++/*
++ * This file is part of fabric-loom, licensed under the MIT License (MIT).
++ *
++ * Copyright (c) 2026 FabricMC
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++package net.fabricmc.loom.kotlin.remapping
++
++import net.fabricmc.tinyremapper.api.TrEnvironment
++import org.objectweb.asm.MethodVisitor
++import org.objectweb.asm.Opcodes
++import org.objectweb.asm.Type
++import org.objectweb.asm.commons.Remapper
++import org.objectweb.asm.tree.AbstractInsnNode
++import org.objectweb.asm.tree.FieldInsnNode
++import org.objectweb.asm.tree.InsnList
++import org.objectweb.asm.tree.InsnNode
++import org.objectweb.asm.tree.LabelNode
++import org.objectweb.asm.tree.LdcInsnNode
++import org.objectweb.asm.tree.MethodInsnNode
++import org.objectweb.asm.tree.MethodNode
++import org.objectweb.asm.tree.VarInsnNode
++import org.objectweb.asm.tree.analysis.Analyzer
++import org.objectweb.asm.tree.analysis.SourceInterpreter
++import org.objectweb.asm.tree.analysis.SourceValue
++import kotlin.metadata.jvm.JvmFieldSignature
++import kotlin.metadata.jvm.JvmMethodSignature
++import kotlin.metadata.jvm.KotlinClassMetadata
++
++/** Kotlin 编译器分别编码宿主类、逻辑名称和 JVM 签名，三者按各自的声明来源处理。 */
++internal class KotlinCallableReferences(
++    private val remapper: Remapper,
++    private val environment: TrEnvironment? = null,
++    private val declarations: KotlinCallableDeclarations? = null,
++) {
++    private val getters = mutableMapOf<String, Pair<MethodNode, MethodVisitor>>()
++    private var localOwner: String? = null
++    private var localMetadata: KotlinClassMetadata? = null
++    private val propertyMethods = mutableListOf<Pair<MethodNode, MethodVisitor>>()
++    private var readers: List<MethodNode> = emptyList()
++
++    fun fieldOwner(
++        owner: String,
++        signature: JvmFieldSignature,
++    ): String = if (environment != null && declarations != null) declarations.fieldOwner(environment, owner, signature) else owner
++
++    fun deferPropertyMethod(
++        method: MethodNode,
++        next: MethodVisitor,
++    ) {
++        propertyMethods.add(method to next)
++    }
++
++    // 直接使用类访问器时没有 TinyRemapper 的分析阶段，仍可核对本类的局部属性表。
++    fun declareLocals(
++        owner: String,
++        metadata: KotlinClassMetadata,
++    ) {
++        if (declarations != null) return
++        localOwner = owner
++        localMetadata = metadata
++    }
++
++    private fun localPropertyName(
++        owner: String,
++        index: Int,
++    ): String? =
++        when {
++            environment != null && declarations != null -> declarations.localProperty(environment, owner, index)
++            owner == localOwner -> localMetadata?.localPropertyName(index)
++            else -> null
++        }
++
++    fun isReference(name: String?): Boolean = name in referenceTypes
++
++    fun remapConstructors(
++        caller: String,
++        method: MethodNode,
++    ) {
++        // 只有确实创建引用的函数需要数据流。按操作数栈定位每个实参，避免将相邻 LDC 误认成宿主。
++        val analysis = lazy(LazyThreadSafetyMode.NONE) { CallableArguments(caller, method) }
++
++        for (instruction in method.instructions) {
++            if (instruction !is MethodInsnNode || instruction.opcode != Opcodes.INVOKESPECIAL) continue
++            if (instruction.name != "<init>" || !isReference(instruction.owner)) continue
++            val flags =
++                when {
++                    instruction.desc.endsWith("${NAMES}I)V") -> 1
++                    instruction.desc.endsWith("${NAMES})V") -> 0
++                    else -> continue
++                }
++            val arguments = analysis.value
++            val frame = arguments.frame(instruction)
++            val slot = frame.stackSize - flags - 3
++            val signature = arguments.string(frame.getStack(slot + 2)) ?: continue
++            val name = arguments.string(frame.getStack(slot + 1))
++            val receiverIndex = frame.stackSize - Type.getArgumentTypes(instruction.desc).size - 1
++            val receiver = frame.getStack(receiverIndex).insns.singleOrNull()
++            val dispatch =
++                method.name == "<init>" && receiver is VarInsnNode && receiver.opcode == Opcodes.ALOAD && receiver.`var` == 0
++            remap(
++                arguments.owner(frame.getStack(slot)),
++                name?.literal,
++                signature.literal,
++                instruction.owner,
++                if (dispatch) readers else emptyList(),
++            )
++            arguments.replace(instruction, name, signature, flags != 0)
++        }
++        // 修改推迟到本方法各调用点均已验证之后，保留分析帧的原始指令序号。
++        if (analysis.isInitialized()) analysis.value.commit()
++    }
++
++    // 旧编译器分三个访问器返回引用信息，读取顺序不受 class 中方法顺序的影响。
++    fun deferGetter(
++        method: MethodNode,
++        next: MethodVisitor,
++    ): Boolean {
++        if (method.name + method.desc !in getterSignatures) return false
++        check(getters.put(method.name, method to next) == null) { "重复的 Kotlin 引用访问器：${method.name}" }
++        return true
++    }
++
++    fun finish(
++        caller: String,
++        referenceClass: String,
++    ) {
++        if (propertyMethods.isNotEmpty()) {
++            readers = propertyReaders(caller, referenceClass)
++            for ((method, next) in propertyMethods) {
++                remapConstructors(caller, method)
++                if (!deferGetter(method, next)) method.accept(next)
++            }
++        }
++        if ("getSignature" in getters) {
++            fun getter(name: String) = CallableArguments(caller, getters.getValue(name).first)
++            val signatureGetter = getter("getSignature")
++            val nameGetter = getter("getName")
++            val ownerGetter = getter("getOwner")
++            val signature = requireNotNull(signatureGetter.string(signatureGetter.returned()))
++            val name = requireNotNull(nameGetter.string(nameGetter.returned()))
++            remap(ownerGetter.owner(ownerGetter.returned()), name.literal, signature.literal, referenceClass, readers)
++            nameGetter.replaceReturn(name)
++            signatureGetter.replaceReturn(signature)
++        }
++        getters.values.forEach { (method, next) -> method.accept(next) }
++    }
++
++    /** 仅从擦除 get 及其实际转发的本类实现取证，不读取无关重载。 */
++    private fun propertyReaders(
++        caller: String,
++        referenceClass: String,
++    ): List<MethodNode> {
++        val arity = referenceClass.substringAfter("PropertyReference").removeSuffix("Impl").toInt()
++        val erased = "(" + "Ljava/lang/Object;".repeat(arity) + ")Ljava/lang/Object;"
++        val methods = propertyMethods.map { it.first }
++        val result = linkedSetOf<MethodNode>()
++
++        fun collect(method: MethodNode) {
++            if (!result.add(method) || method.access and (Opcodes.ACC_BRIDGE or Opcodes.ACC_SYNTHETIC) == 0) return
++            for (call in method.instructions.filterIsInstance<MethodInsnNode>()) {
++                if (call.owner == caller) methods.singleOrNull { it.name == call.name && it.desc == call.desc }?.let(::collect)
++            }
++        }
++        methods.singleOrNull { it.name == "get" && it.desc == erased }?.let(::collect)
++        return result.toList()
++    }
++
++    private fun remap(
++        owner: String?,
++        name: LdcInsnNode?,
++        signature: LdcInsnNode,
++        referenceClass: String,
++        accessors: List<MethodNode>,
++    ) {
++        val text = signature.cst as String
++        val property = referenceClass.contains("PropertyReference")
++        val local = localProperty.matchEntire(text)
++        if (local != null) {
++            val index = local.groupValues[1].toIntOrNull()
++            require(
++                property && owner != null && index != null && name != null && localPropertyName(owner, index) == name.cst,
++            ) { "局部委托属性宿主、索引或名称不匹配：$owner.${name?.cst} $text" }
++            return
++        }
++        val start = text.indexOf('(')
++        require(start > 0) { "无效的 Kotlin 引用签名：$text" }
++        val member = text.substring(0, start)
++        val descriptor = text.substring(start)
++        if (property && owner != null && environment != null && declarations != null) {
++            val field = declarations.field(environment, owner, JvmMethodSignature(member, descriptor), name?.cst as? String, accessors)
++            if (field != null) {
++                val target = field.declaration
++                val mappedField = remapper.mapFieldName(target.owner.name, target.name, target.desc)
++                requireNotNull(name).cst = field.kotlinName ?: mappedField
++                signature.cst = getterName(mappedField) + remapper.mapMethodDesc(descriptor)
++                return
++            }
++        }
++        // 动态宿主只提供运行期 Class，不能猜测成员映射。描述符中的类名仍可独立重映射。
++        val mapped = if (owner == null || member.startsWith('<')) member else remapper.mapMethodName(owner, member, descriptor)
++        if (mapped != member && owner != null && name != null) {
++            val logical =
++                environment?.let {
++                    declarations?.logicalName(it, owner, JvmMethodSignature(member, descriptor), property)
++                }
++            if (logical != null) {
++                require(name.cst == logical) { "Kotlin 引用逻辑名与声明不符：$owner.$text，预期 $logical，实际 ${name.cst}" }
++            } else if (!property && name.cst == member) {
++                // JavaBean 的 isReady 即使与 getter 同名，也是独立的属性名。字段由上面的真实声明映射。
++                name.cst = mapped
++            }
++        }
++        signature.cst = mapped + remapper.mapMethodDesc(descriptor)
++    }
++
++    private class StringArgument(
++        val source: SourceValue,
++        private val text: String,
++    ) {
++        val literal = LdcInsnNode(text)
++        val changed get() = text != literal.cst
++    }
++
++    // 默认形参的来源是空集合，遇到常量分支后会被集合并集覆盖。标记仅属于分析帧，不写入目标方法。
++    private class ArgumentSources : SourceInterpreter(Opcodes.ASM9) {
++        override fun newParameterValue(
++            isInstanceMethod: Boolean,
++            local: Int,
++            type: Type,
++        ): SourceValue = SourceValue(type.size, LabelNode())
++    }
++
++    private class CallableArguments(
++        caller: String,
++        private val method: MethodNode,
++    ) {
++        private val label = "$caller.${method.name}${method.desc}"
++        private val frames = Analyzer(ArgumentSources()).analyze(caller, method)
++        private val replacements = mutableListOf<() -> Unit>()
++
++        fun frame(instruction: AbstractInsnNode) =
++            requireNotNull(frames[method.instructions.indexOf(instruction)]) { "Kotlin 引用不可达：$label" }
++
++        private fun resolve(
++            value: SourceValue,
++            owner: Boolean,
++        ): String? {
++            val pending = ArrayDeque<AbstractInsnNode>()
++            val seen = mutableSetOf<AbstractInsnNode>()
++            val results = mutableSetOf<String?>()
++
++            fun follow(input: SourceValue) {
++                if (input.insns.isEmpty()) results.add(null) else pending.addAll(input.insns)
++            }
++            follow(value)
++            while (pending.isNotEmpty()) {
++                val source = pending.removeFirst()
++                if (!seen.add(source)) continue
++                when {
++                    source is VarInsnNode && source.opcode == Opcodes.ALOAD -> follow(frame(source).getLocal(source.`var`))
++                    source.opcode == Opcodes.ASTORE || source.opcode == Opcodes.CHECKCAST || source.opcode == Opcodes.DUP ->
++                        follow(frame(source).let { it.getStack(it.stackSize - 1) })
++                    source is LdcInsnNode ->
++                        results.add(if (owner) (source.cst as? Type)?.internalName else source.cst as? String)
++                    owner && source is FieldInsnNode && source.opcode == Opcodes.GETSTATIC &&
++                        source.name == "TYPE" && source.desc == "Ljava/lang/Class;" -> results.add(source.owner)
++                    owner && source is MethodInsnNode && source.opcode == Opcodes.INVOKESTATIC &&
++                        source.owner == INTERNAL + "Reflection" && source.name in ownerFactories -> {
++                        val args = Type.getArgumentTypes(source.desc)
++                        require(args.firstOrNull()?.descriptor == "Ljava/lang/Class;") { "Kotlin 引用宿主包装参数不完整：$label" }
++                        follow(frame(source).let { it.getStack(it.stackSize - args.size) })
++                    }
++                    else -> results.add(null)
++                }
++            }
++            require(results.size == 1) { "Kotlin 引用来源不唯一：$label -> $results" }
++            return results.single()
++        }
++
++        fun owner(value: SourceValue): String? = resolve(value, true)
++
++        fun string(value: SourceValue): StringArgument? = resolve(value, false)?.let { StringArgument(value, it) }
++
++        private fun exit() = method.instructions.single { it.opcode == Opcodes.ARETURN }
++
++        fun returned(): SourceValue = frame(exit()).let { it.getStack(it.stackSize - 1) }
++
++        // 仅在无分支、无栈复制的直线段替换单个取值点。其他场景保留原有运算及其他消费者。
++        private fun direct(
++            arg: StringArgument,
++            consumer: AbstractInsnNode,
++        ): AbstractInsnNode? {
++            val load = arg.source.insns.singleOrNull() ?: return null
++            if (load.opcode != Opcodes.LDC && load.opcode != Opcodes.ALOAD) return null
++            var cursor = load.next
++            while (cursor != null && cursor !== consumer) {
++                if (cursor is LabelNode || cursor.opcode in Opcodes.DUP..Opcodes.SWAP ||
++                    cursor.opcode in Opcodes.IFEQ..Opcodes.LOOKUPSWITCH || cursor.opcode == Opcodes.IFNULL || cursor.opcode == Opcodes.IFNONNULL
++                ) return null
++                cursor = cursor.next
++            }
++            return if (cursor === consumer) load else null
++        }
++
++        fun replaceReturn(arg: StringArgument) {
++            if (!arg.changed) return
++            val consumer = exit()
++            val load = direct(arg, consumer)
++            if (load != null) {
++                method.instructions.set(load, arg.literal)
++            } else {
++                method.instructions.insertBefore(consumer, InsnNode(Opcodes.POP))
++                method.instructions.insertBefore(consumer, arg.literal)
++            }
++        }
++
++        fun replace(
++            consumer: MethodInsnNode,
++            name: StringArgument?,
++            signature: StringArgument,
++            flags: Boolean,
++        ) {
++            val rename = name?.takeIf { it.changed }
++            if (rename == null && !signature.changed) return
++            val nameLoad = rename?.let { direct(it, consumer) }
++            val signatureLoad = direct(signature, consumer)
++            val code = method.instructions
++            if ((rename == null || nameLoad != null) && signatureLoad != null) {
++                replacements.add {
++                    if (rename != null) code.set(requireNotNull(nameLoad), rename.literal)
++                    if (signature.changed) code.set(signatureLoad, signature.literal)
++                }
++                return
++            }
++
++            // 签名位于 flags 之前，旧式构造器则以签名结尾。先保留已计算的 flags，再只更新本次调用的实参。
++            val local = method.maxLocals
++            require(!flags || local < 65535) { "引用构造器缺少暂存 flags 的本地槽：$label" }
++            replacements.add {
++                val replacement = InsnList()
++                if (flags) {
++                    method.maxLocals = local + 1
++                    replacement.add(VarInsnNode(Opcodes.ISTORE, local))
++                }
++                replacement.add(InsnNode(if (rename == null) Opcodes.POP else Opcodes.POP2))
++                if (rename != null) replacement.add(rename.literal)
++                replacement.add(signature.literal)
++                if (flags) replacement.add(VarInsnNode(Opcodes.ILOAD, local))
++                code.insertBefore(consumer, replacement)
++            }
++        }
++
++        fun commit() = replacements.forEach { it() }
++    }
++
++    private companion object {
++        val ownerFactories = setOf("getOrCreateKotlinClass", "getOrCreateKotlinPackage", "createKotlinClass")
++        const val INTERNAL = "kotlin/jvm/internal/"
++        const val NAMES = "Ljava/lang/String;Ljava/lang/String;"
++        val localProperty = Regex("""<v#([0-9]+)>""")
++        val getterSignatures =
++            setOf(
++                "getName()Ljava/lang/String;",
++                "getSignature()Ljava/lang/String;",
++                "getOwner()Lkotlin/reflect/KDeclarationContainer;",
++            )
++        val referenceTypes =
++            buildSet {
++                add(INTERNAL + "FunctionReference")
++                add(INTERNAL + "FunctionReferenceImpl")
++                add(INTERNAL + "AdaptedFunctionReference")
++                for (prefix in listOf("PropertyReference", "MutablePropertyReference")) {
++                    for (arity in 0..2) {
++                        add("$INTERNAL$prefix$arity")
++                        add("$INTERNAL$prefix${arity}Impl")
++                    }
++                }
++            }
++    }
++}
+diff --git a/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinModuleResourceRemapper.kt b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinModuleResourceRemapper.kt
+new file mode 100644
+index 00000000..8d065e6a
+--- /dev/null
++++ b/src/main/kotlin/net/fabricmc/loom/kotlin/remapping/KotlinModuleResourceRemapper.kt
+@@ -0,0 +1,149 @@
++/*
++ * This file is part of fabric-loom, licensed under the MIT License (MIT).
++ *
++ * Copyright (c) 2026 FabricMC
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++package net.fabricmc.loom.kotlin.remapping
++
++import net.fabricmc.loom.util.kotlin.KotlinModuleIndex
++import net.fabricmc.loom.util.kotlin.KotlinModuleIndex.Part
++import net.fabricmc.tinyremapper.OutputConsumerPath
++import net.fabricmc.tinyremapper.TinyRemapper
++import org.objectweb.asm.ClassReader
++import org.objectweb.asm.ClassVisitor
++import org.objectweb.asm.Opcodes
++import org.objectweb.asm.commons.Remapper
++import org.objectweb.asm.tree.AnnotationNode
++import java.io.InputStream
++import java.nio.file.Files
++import java.nio.file.Path
++import kotlin.metadata.jvm.KmModule
++import kotlin.metadata.jvm.KotlinModuleMetadata
++import kotlin.metadata.jvm.UnstableMetadataApi
++
++/** JVM 宿主按类映射迁移，显式声明的 Kotlin 包名独立于物理包。 */
++@OptIn(UnstableMetadataApi::class)
++internal class KotlinModuleResourceRemapper(
++    private val root: Path,
++) : OutputConsumerPath.ResourceRemapper {
++    override fun canTransform(
++        remapper: TinyRemapper,
++        relativePath: Path,
++    ): Boolean =
++        relativePath.nameCount == 2 &&
++            relativePath.getName(0).toString() == "META-INF" &&
++            relativePath.fileName.toString().endsWith(".kotlin_module")
++
++    override fun transform(
++        destinationDirectory: Path,
++        relativePath: Path,
++        input: InputStream,
++        remapper: TinyRemapper,
++    ) {
++        val output = destinationDirectory.resolve("META-INF").resolve(relativePath.fileName.toString())
++        val result = remapModule(input.readBytes(), remapper.environment.remapper)
++        Files.createDirectories(output.parent)
++        Files.write(output, result)
++    }
++
++    internal fun remapModule(
++        bytes: ByteArray,
++        mapper: Remapper,
++    ): ByteArray {
++        val original = KotlinModuleMetadata.read(bytes)
++        val before = parts(original.kmModule)
++        val index = KotlinModuleIndex.read(bytes)
++        require(index.parts().size == before.size && index.parts().toSet() == before.toSet()) {
++            "Kotlin 模块原始索引与声明不一致"
++        }
++        val sourceNames = mutableMapOf<String, String>()
++        fun mapped(name: String): String {
++            val result = mapper.mapType(name)
++            val previous = sourceNames.putIfAbsent(result, name)
++            require(previous == null || previous == name) { "Kotlin 模块类名冲突：$previous 与 $name -> $result" }
++            return result
++        }
++        val after =
++            before.map { part ->
++                val owner = mapped(part.owner)
++                val facade = part.facade?.let(::mapped)
++                require(facade == null || facade.jvmPackage() == owner.jvmPackage() && facade != owner) {
++                    "Kotlin 多文件部件与门面重映射后无法在同一个 JVM 包中表示：$owner -> $facade"
++                }
++                val logical =
++                    if (owner.jvmPackage() == part.owner.jvmPackage()) {
++                        part.logicalPackage
++                    } else {
++                        mappedPackage(part, owner)
++                    }
++                Part(logical, owner, facade)
++            }
++        if (before == after) return bytes
++
++        val result = index.write(after)
++        val actual = parts(KotlinModuleMetadata.read(result).kmModule)
++        require(actual.size == after.size && actual.toSet() == after.toSet()) { "Kotlin 模块回读的门面或部件归属与类映射不符" }
++        return result
++    }
++
++    private fun parts(module: KmModule): List<Part> =
++        buildList {
++            for ((pkg, entries) in module.packageParts) {
++                entries.fileFacades.forEach { add(Part(pkg, it, null)) }
++                entries.multiFileClassParts.forEach { (owner, facade) -> add(Part(pkg, owner, facade)) }
++            }
++        }
++
++    private fun String.jvmPackage(): String = substringBeforeLast('/', "").replace('/', '.')
++
++    // pn 可以与原 JVM 包恰好相同。仅凭模块中的两个包名无法区分显式包与默认包。
++    private fun mappedPackage(
++        part: Part,
++        target: String,
++    ): String {
++        val owner = part.owner
++        require(owner.isNotEmpty() && owner.none { it == '.' || it == '\\' || it == ':' } && !owner.startsWith('/')) {
++            "非法 Kotlin 模块宿主：$owner"
++        }
++        val file = root.resolve("$owner.class")
++        val reader = Files.newInputStream(file).use { ClassReader(it) }
++        require(reader.className == owner) { "Kotlin 模块宿主路径与类声明不一致：$file" }
++        var declaration: AnnotationNode? = null
++        val visitor =
++            object : ClassVisitor(Opcodes.ASM9) {
++                override fun visitAnnotation(
++                    descriptor: String,
++                    visible: Boolean,
++                ): AnnotationNode? {
++                    if (descriptor != KotlinMetadataRemappingClassVisitor.ANNOTATION_DESCRIPTOR) return null
++                    require(declaration == null) { "Kotlin 模块宿主含重复元数据：$owner" }
++                    return AnnotationNode(descriptor).also { declaration = it }
++                }
++            }
++        reader.accept(visitor, ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
++        val header = requireNotNull(declaration?.readKotlinHeader()) { "Kotlin 模块宿主缺少元数据：$owner" }
++        require(header.packageName.ifEmpty { owner.jvmPackage() } == part.logicalPackage) {
++            "Kotlin 模块逻辑包与原始声明不一致：$owner -> ${part.logicalPackage}"
++        }
++        return header.packageName.ifEmpty { target.jvmPackage() }
++    }
++}
+diff --git a/src/main/resources/META-INF/services/net.fabricmc.loom.util.kotlin.KotlinMetadataTinyRemapperExtension b/src/main/resources/META-INF/services/net.fabricmc.loom.util.kotlin.KotlinMetadataTinyRemapperExtension
+new file mode 100644
+index 00000000..b75a7339
+--- /dev/null
++++ b/src/main/resources/META-INF/services/net.fabricmc.loom.util.kotlin.KotlinMetadataTinyRemapperExtension
+@@ -0,0 +1 @@
++net.fabricmc.loom.kotlin.remapping.KotlinMetadataTinyRemapperProvider
+diff --git a/src/test/kotlin/net/fabricmc/loom/test/unit/KotlinDeclarationNamesTest.kt b/src/test/kotlin/net/fabricmc/loom/test/unit/KotlinDeclarationNamesTest.kt
+new file mode 100644
+index 00000000..d86be706
+--- /dev/null
++++ b/src/test/kotlin/net/fabricmc/loom/test/unit/KotlinDeclarationNamesTest.kt
+@@ -0,0 +1,230 @@
++/*
++ * This file is part of fabric-loom, licensed under the MIT License (MIT).
++ *
++ * Copyright (c) 2022-2023 FabricMC
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++package net.fabricmc.loom.test.unit
++
++import net.fabricmc.loom.kotlin.remapping.KotlinAliasReference
++import net.fabricmc.loom.kotlin.remapping.KotlinClassRemapper
++import net.fabricmc.loom.kotlin.remapping.KotlinMetadataTinyRemapperExtensionImpl
++import net.fabricmc.loom.kotlin.remapping.readKotlinHeader
++import net.fabricmc.tinyremapper.TinyRemapper
++import org.junit.jupiter.api.Assertions.assertEquals
++import org.junit.jupiter.api.Assertions.assertFalse
++import org.junit.jupiter.api.Assertions.assertThrows
++import org.junit.jupiter.api.Assertions.assertTrue
++import org.junit.jupiter.api.Test
++import org.junit.jupiter.api.io.TempDir
++import org.objectweb.asm.ClassReader
++import org.objectweb.asm.ClassWriter
++import org.objectweb.asm.Opcodes
++import org.objectweb.asm.commons.Remapper
++import org.objectweb.asm.tree.ClassNode
++import java.nio.file.Files
++import java.nio.file.Path
++import java.util.concurrent.ConcurrentHashMap
++import kotlin.metadata.ClassKind
++import kotlin.metadata.KmClass
++import kotlin.metadata.KmClassifier
++import kotlin.metadata.KmEnumEntry
++import kotlin.metadata.KmFunction
++import kotlin.metadata.KmPackage
++import kotlin.metadata.KmType
++import kotlin.metadata.KmTypeAlias
++import kotlin.metadata.KmTypeParameter
++import kotlin.metadata.KmTypeProjection
++import kotlin.metadata.KmVariance
++import kotlin.metadata.Visibility
++import kotlin.metadata.jvm.JvmMetadataVersion
++import kotlin.metadata.jvm.KotlinClassMetadata
++import kotlin.metadata.kind
++import kotlin.metadata.visibility
++
++class KotlinDeclarationNamesTest {
++    private val version = JvmMetadataVersion(2, 1, 0)
++
++    @Test
++    fun `按真实门面迁移跨库顶层别名并保留显式逻辑包`(
++        @TempDir root: Path,
++    ) {
++        for (explicit in listOf(false, true)) {
++            val aliases =
++                KmPackage().apply {
++                    typeAliases.add(
++                        KmTypeAlias("Size").apply {
++                            visibility = Visibility.PUBLIC
++                            underlyingType = integer()
++                            expandedType = integer()
++                        },
++                    )
++                }
++            val consumer =
++                KmPackage().apply {
++                    functions.add(
++                        KmFunction("size").apply {
++                            returnType = integer().apply { abbreviatedType = alias("old/Size") }
++                        },
++                    )
++                }
++            val library = write(root, "old/TypesKt", aliases, if (explicit) "old" else "")
++            val caller = write(root, "use/ReaderKt", consumer, "")
++            val output = ConcurrentHashMap<String, ByteArray>()
++            val mapper =
++                TinyRemapper
++                    .newRemapper()
++                    .withMappings { it.acceptClass("old/TypesKt", "new/T") }
++                    .extension(KotlinMetadataTinyRemapperExtensionImpl)
++                    .build()
++            try {
++                mapper.readClassPath(library)
++                mapper.readInputs(caller)
++                mapper.apply { name, data -> output[name] = data }
++            } finally {
++                mapper.finish()
++            }
++            val node = ClassNode()
++            ClassReader(output.getValue("use/ReaderKt")).accept(node, 0)
++            val header = requireNotNull(node.visibleAnnotations.single().readKotlinHeader())
++            val result = KotlinClassMetadata.readStrict(header) as KotlinClassMetadata.FileFacade
++            val type = result.kmPackage.functions.single().returnType
++            assertEquals(integer().classifier, type.classifier)
++            assertEquals(KmClassifier.TypeAlias(if (explicit) "old/Size" else "new/Size"), type.abbreviatedType?.classifier)
++        }
++    }
++
++    @Test
++    fun `同根别名必须先代入使用点实参再按结构识别声明`() {
++        fun box(element: KmType) =
++            KmType().apply {
++                classifier = KmClassifier.Class("api/Box")
++                arguments.add(KmTypeProjection(KmVariance.INVARIANT, element))
++            }
++
++        val use =
++            alias("old/Boxes").apply {
++                arguments.add(KmTypeProjection(KmVariance.INVARIANT, integer()))
++            }
++        val definition =
++            KmTypeAlias("Boxes").apply {
++                typeParameters.add(KmTypeParameter("T", 7, KmVariance.INVARIANT))
++                expandedType = box(KmType().apply { classifier = KmClassifier.TypeParameter(7) })
++            }
++        assertTrue(KotlinAliasReference("old/Boxes", use, box(integer())).matches(definition))
++        val text = KmType().apply { classifier = KmClassifier.Class("kotlin/String") }
++        assertFalse(KotlinAliasReference("old/Boxes", use, box(text)).matches(definition))
++    }
++
++    @Test
++    fun `嵌套别名和伴生对象按完整宿主改名`() {
++        val mapper =
++            object : Remapper(Opcodes.ASM9) {
++                override fun map(internalName: String): String =
++                    when (internalName) {
++                        "api/Container" -> "m/C"
++                        "api/Container\$Inner" -> "m/C\$N"
++                        "api/Container\$Companion" -> "m/C\$K"
++                        "api/Container\$Inner\$Alias", "Inner", "Companion" -> error("使用了错误的 JVM 宿主")
++                        else -> internalName
++                    }
++            }
++        val owner =
++            KmClass().apply {
++                name = "api/Container"
++                nestedClasses.addAll(listOf("Inner", "Companion"))
++                companionObject = "Companion"
++                functions.add(
++                    KmFunction("read").apply {
++                        returnType = integer().apply { abbreviatedType = alias("api/Container.Inner.Alias") }
++                    },
++                )
++            }
++        KotlinClassRemapper(mapper).remap(owner)
++        assertEquals(listOf("N", "K"), owner.nestedClasses)
++        assertEquals("K", owner.companionObject)
++        assertEquals(KmClassifier.TypeAlias("m/C.N.Alias"), owner.functions.single().returnType.abbreviatedType?.classifier)
++    }
++
++    @Test
++    fun `枚举声明按字段键映射且禁止重名`() {
++        fun declaration() =
++            KmClass().apply {
++                name = "api/Flag"
++                kind = ClassKind.ENUM_CLASS
++                kmEnumEntries.add(KmEnumEntry("FIRST"))
++                kmEnumEntries.add(KmEnumEntry("SECOND"))
++            }
++
++        fun mapper(first: String) =
++            KotlinClassRemapper(
++                object : Remapper(Opcodes.ASM9) {
++                    override fun mapFieldName(
++                        owner: String,
++                        name: String,
++                        descriptor: String,
++                    ): String {
++                        assertEquals("api/Flag", owner)
++                        assertEquals("Lapi/Flag;", descriptor)
++                        return if (name == "FIRST") first else name
++                    }
++                },
++            )
++        assertEquals(listOf("field_1", "SECOND"), mapper("field_1").remap(declaration()).kmEnumEntries.map { it.name })
++        assertThrows(IllegalArgumentException::class.java) { mapper("SECOND").remap(declaration()) }
++    }
++
++    private fun integer() = KmType().apply { classifier = KmClassifier.Class("kotlin/Int") }
++
++    private fun alias(name: String) = KmType().apply { classifier = KmClassifier.TypeAlias(name) }
++
++    private fun write(
++        root: Path,
++        owner: String,
++        pkg: KmPackage,
++        logicalPackage: String,
++    ): Path {
++        val header = KotlinClassMetadata.FileFacade(pkg, version, 0).write()
++        val writer = ClassWriter(0)
++        writer.visit(Opcodes.V17, Opcodes.ACC_PUBLIC or Opcodes.ACC_FINAL, owner, null, "java/lang/Object", null)
++        writer.visitAnnotation("Lkotlin/Metadata;", true).apply {
++            visit("k", header.kind)
++            visit("mv", header.metadataVersion)
++            if (logicalPackage.isNotEmpty()) visit("pn", logicalPackage)
++            visitArray("d1").apply {
++                header.data1.forEach { visit(null, it) }
++                visitEnd()
++            }
++            visitArray("d2").apply {
++                header.data2.forEach { visit(null, it) }
++                visitEnd()
++            }
++            visitEnd()
++        }
++        for (function in pkg.functions) {
++            writer.visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_NATIVE, function.name, "()I", null, null).visitEnd()
++        }
++        writer.visitEnd()
++        val file = root.resolve("$owner.class")
++        Files.createDirectories(file.parent)
++        return Files.write(file, writer.toByteArray())
++    }
++}
+diff --git a/src/test/kotlin/net/fabricmc/loom/test/unit/KotlinMemberRemappingTest.kt b/src/test/kotlin/net/fabricmc/loom/test/unit/KotlinMemberRemappingTest.kt
+new file mode 100644
+index 00000000..4d7f21ae
+--- /dev/null
++++ b/src/test/kotlin/net/fabricmc/loom/test/unit/KotlinMemberRemappingTest.kt
+@@ -0,0 +1,949 @@
++/*
++ * This file is part of fabric-loom, licensed under the MIT License (MIT).
++ *
++ * Copyright (c) 2026 FabricMC
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++package net.fabricmc.loom.test.unit
++
++import net.fabricmc.loom.kotlin.remapping.KotlinCallableDeclarations
++import net.fabricmc.loom.kotlin.remapping.KotlinCallableReferences
++import net.fabricmc.loom.kotlin.remapping.KotlinClassRemapper
++import net.fabricmc.loom.kotlin.remapping.KotlinMetadataRemappingClassVisitor
++import net.fabricmc.loom.kotlin.remapping.KotlinMetadataTinyRemapperExtensionImpl
++import net.fabricmc.tinyremapper.IMappingProvider
++import net.fabricmc.tinyremapper.TinyRemapper
++import org.junit.jupiter.api.Assertions.assertEquals
++import org.junit.jupiter.api.Assertions.assertThrows
++import org.junit.jupiter.api.Assertions.assertTrue
++import org.junit.jupiter.api.Test
++import org.junit.jupiter.api.io.TempDir
++import org.objectweb.asm.ClassReader
++import org.objectweb.asm.ClassWriter
++import org.objectweb.asm.Label
++import org.objectweb.asm.Opcodes
++import org.objectweb.asm.Type
++import org.objectweb.asm.commons.Remapper
++import org.objectweb.asm.tree.AnnotationNode
++import org.objectweb.asm.tree.ClassNode
++import org.objectweb.asm.tree.LdcInsnNode
++import org.objectweb.asm.tree.MethodNode
++import org.objectweb.asm.tree.analysis.Analyzer
++import org.objectweb.asm.tree.analysis.BasicVerifier
++import java.nio.file.Files
++import java.nio.file.Path
++import java.util.concurrent.ConcurrentHashMap
++import kotlin.contracts.ExperimentalContracts
++import kotlin.metadata.ExperimentalAnnotationsInMetadata
++import kotlin.metadata.ExperimentalContextReceivers
++import kotlin.metadata.KmAnnotation
++import kotlin.metadata.KmAnnotationArgument
++import kotlin.metadata.KmClass
++import kotlin.metadata.KmClassifier
++import kotlin.metadata.KmContract
++import kotlin.metadata.KmEffect
++import kotlin.metadata.KmEffectExpression
++import kotlin.metadata.KmEffectType
++import kotlin.metadata.KmFunction
++import kotlin.metadata.KmPackage
++import kotlin.metadata.KmProperty
++import kotlin.metadata.KmType
++import kotlin.metadata.KmValueParameter
++import kotlin.metadata.jvm.JvmFieldSignature
++import kotlin.metadata.jvm.JvmMetadataVersion
++import kotlin.metadata.jvm.JvmMethodSignature
++import kotlin.metadata.jvm.KotlinClassMetadata
++import kotlin.metadata.jvm.Metadata
++import kotlin.metadata.jvm.fieldSignature
++import kotlin.metadata.jvm.getterSignature
++import kotlin.metadata.jvm.setterSignature
++import kotlin.metadata.jvm.signature
++import kotlin.reflect.KProperty
++
++private class ReloadInput
++
++private class CompanionStorage {
++    companion object {
++        @JvmField val count = 42
++    }
++}
++
++private interface GameReload {
++    var current: ReloadInput
++
++    fun reload(input: ReloadInput): Runnable
++}
++
++private interface LoaderReload : GameReload
++
++private class LocalDelegate {
++    operator fun getValue(
++        receiver: Nothing?,
++        property: KProperty<*>,
++    ): Int = property.name.length
++}
++
++private class LocalOwner {
++    fun size(): Int {
++        val ticket by LocalDelegate()
++        return ticket
++    }
++}
++
++private open class ReloadParent {
++    private val slot = 2
++
++    fun original() = slot
++}
++
++private class KotlinListener :
++    ReloadParent(),
++    LoaderReload {
++    override var current = ReloadInput()
++    val slot = 1
++
++    override fun reload(input: ReloadInput): Runnable =
++        object : Runnable {
++            override fun run() {
++                current = input
++            }
++        }
++
++    fun binding() = ::reload
++}
++
++class KotlinMemberRemappingTest {
++    @Test
++    @OptIn(ExperimentalContextParameters::class)
++    fun `隔离读取器同时保留旧版上下文接收者和新版上下文参数的类型`() {
++        val mapper = object : Remapper(Opcodes.ASM9) {
++            override fun map(internalName: String) = internalName.replace("api/", "mapped/")
++        }
++        for (version in listOf(JvmMetadataVersion(2, 1, 0), JvmMetadataVersion(2, 3, 0))) {
++            fun argument() = KmValueParameter("input").apply {
++                type = KmType().apply { classifier = KmClassifier.Class("api/Input") }
++            }
++            val pkg = KmPackage().apply {
++                functions.add(KmFunction("read").apply {
++                    returnType = KmType().apply { classifier = KmClassifier.Class("kotlin/Int") }
++                    contextParameters.add(argument())
++                })
++                properties.add(KmProperty("current").apply {
++                    returnType = KmType().apply { classifier = KmClassifier.Class("kotlin/Int") }
++                    contextParameters.add(argument())
++                })
++            }
++            val source = KotlinClassMetadata.FileFacade(pkg, version, 0).write()
++            val original = KotlinClassMetadata.readStrict(source) as KotlinClassMetadata.FileFacade
++            KotlinClassRemapper(mapper).remap(original.kmPackage)
++            val result = KotlinClassMetadata.readStrict(original.write()) as KotlinClassMetadata.FileFacade
++            assertEquals(version, result.version)
++            val expected = KmClassifier.Class("mapped/Input")
++            assertEquals(expected, result.kmPackage.functions.single().contextParameters.single().type.classifier)
++            assertEquals(expected, result.kmPackage.properties.single().contextParameters.single().type.classifier)
++        }
++    }
++
++    @Test
++    @OptIn(ExperimentalContextReceivers::class, ExperimentalContracts::class, ExperimentalAnnotationsInMetadata::class)
++    fun `类上下文与契约递归类型以及注解参数使用真实映射`() {
++        fun input() = KmType().apply { classifier = KmClassifier.Class("api/Input") }
++        fun condition() = KmEffectExpression().apply { isInstanceType = input() }
++        val nested =
++            KmAnnotationArgument.AnnotationValue(
++                KmAnnotation("api/Tag", mapOf("target" to KmAnnotationArgument.KClassValue("api/Input"))),
++            )
++        val values =
++            KmAnnotationArgument.ArrayValue(
++                listOf(
++                    nested,
++                    KmAnnotationArgument.ArrayKClassValue("api/Input", 2),
++                    KmAnnotationArgument.EnumValue("api/Flag", "FIRST"),
++                    KmAnnotationArgument.StringValue("api/Input"),
++                ),
++            )
++        val effect =
++            KmEffect(KmEffectType.RETURNS_CONSTANT, null).apply {
++                constructorArguments.add(condition())
++                conclusion =
++                    condition().apply {
++                        andArguments.add(condition().apply { orArguments.add(condition()) })
++                    }
++            }
++        val declaration =
++            KmClass().apply {
++                name = "api/Holder"
++                contextReceiverTypes.add(input())
++                annotations.add(KmAnnotation("api/Wrapper", mapOf("items" to values)))
++                functions.add(
++                    KmFunction("check").apply {
++                        returnType = input()
++                        contract = KmContract().apply { effects.add(effect) }
++                    },
++                )
++            }
++        val mapper =
++            object : Remapper(Opcodes.ASM9) {
++                override fun map(internalName: String) = internalName.replace("api/", "mapped/")
++
++                override fun mapFieldName(
++                    owner: String,
++                    name: String,
++                    descriptor: String,
++                ) = if (owner == "api/Flag" && descriptor == "Lapi/Flag;" && name == "FIRST") "field_1" else name
++
++                override fun mapAnnotationAttributeName(
++                    descriptor: String,
++                    name: String,
++                ) = if (descriptor == "Lapi/Tag;" && name == "target") "kind" else name
++            }
++        KotlinClassRemapper(mapper).remap(declaration)
++        val mapped = KmClassifier.Class("mapped/Input")
++        assertEquals(mapped, declaration.contextReceiverTypes.single().classifier)
++        assertEquals(mapped, effect.constructorArguments.single().isInstanceType?.classifier)
++        assertEquals(mapped, effect.conclusion?.isInstanceType?.classifier)
++        assertEquals(mapped, effect.conclusion?.andArguments?.single()?.orArguments?.single()?.isInstanceType?.classifier)
++        val annotation = declaration.annotations.single()
++        assertEquals("mapped/Wrapper", annotation.className)
++        val arguments = (annotation.arguments.getValue("items") as KmAnnotationArgument.ArrayValue).elements
++        val tag = (arguments[0] as KmAnnotationArgument.AnnotationValue).annotation
++        assertEquals("mapped/Tag", tag.className)
++        assertEquals(KmAnnotationArgument.KClassValue("mapped/Input"), tag.arguments.getValue("kind"))
++        assertEquals(KmAnnotationArgument.ArrayKClassValue("mapped/Input", 2), arguments[1])
++        assertEquals(KmAnnotationArgument.EnumValue("mapped/Flag", "field_1"), arguments[2])
++        assertEquals(KmAnnotationArgument.StringValue("api/Input"), arguments[3])
++    }
++
++    @Test
++    fun `外部接口传播真实覆写名并保持逻辑名和同名字段`(
++        @TempDir project: Path,
++    ) {
++        val root = "net/fabricmc/loom/test/unit/"
++        val listener = root + "KotlinListener"
++        val parent = root + "GameReload"
++        val storage = root + "CompanionStorage"
++        val resource = "L${root}ReloadInput;"
++        val descriptor = "($resource)Ljava/lang/Runnable;"
++
++        fun source(name: String): Path {
++            val path = project.resolve("$name.class")
++            requireNotNull(javaClass.classLoader.getResourceAsStream("$root$name.class")).use { Files.copy(it, path) }
++            return path
++        }
++
++        val remapper =
++            TinyRemapper
++                .newRemapper()
++                .withMappings {
++                    it.acceptClass(root + "ReloadInput", "mapped/Input")
++                    it.acceptMethod(IMappingProvider.Member(parent, "reload", descriptor), "method_1")
++                    it.acceptMethod(IMappingProvider.Member(parent, "getCurrent", "()$resource"), "method_2")
++                    it.acceptMethod(IMappingProvider.Member(parent, "setCurrent", "($resource)V"), "method_3")
++                    it.acceptField(IMappingProvider.Member(root + "ReloadParent", "slot", "I"), "parentSlot")
++                    it.acceptField(IMappingProvider.Member(storage, "count", "I"), "field_42")
++                }.extension(KotlinMetadataTinyRemapperExtensionImpl)
++                .build()
++        val output = ConcurrentHashMap<String, ClassNode>()
++        try {
++            remapper.readClassPath(source("GameReload"), source("LoaderReload"), source("ReloadParent"), source("ReloadInput"))
++            remapper.readInputs(source("KotlinListener"), source("KotlinListener\$reload\$1"), source("KotlinListener\$binding\$1"))
++            remapper.readInputs(source("CompanionStorage"), source("CompanionStorage\$Companion"))
++            remapper.apply { name, bytes -> output[name] = ClassNode().also { ClassReader(bytes).accept(it, 0) } }
++        } finally {
++            remapper.finish()
++        }
++
++        val type = output.getValue(listener)
++        val metadata = type.visibleAnnotations.single { it.desc == "Lkotlin/Metadata;" }
++        val parsed = KotlinClassMetadata.readStrict(metadata.header()) as KotlinClassMetadata.Class
++        val method = parsed.kmClass.functions.single { it.name == "reload" }
++        val mapped = "(Lmapped/Input;)Ljava/lang/Runnable;"
++        assertEquals("method_1", method.signature?.name)
++        assertEquals(mapped, method.signature?.descriptor)
++        assertTrue(type.methods.any { it.name == "method_1" && it.desc == mapped })
++        val current = parsed.kmClass.properties.single { it.name == "current" }
++        assertEquals("method_2", current.getterSignature?.name)
++        assertEquals("method_3", current.setterSignature?.name)
++        assertEquals("slot", parsed.kmClass.properties.single { it.name == "slot" }.fieldSignature?.name)
++        val anonymous = output.getValue("$listener\$reload\$1")
++        assertEquals("method_1", anonymous.outerMethod)
++        assertEquals(mapped, anonymous.outerMethodDesc)
++        val reference = output.getValue("$listener\$binding\$1")
++        val constants = reference.methods.single { it.name == "<init>" }.instructions.filterIsInstance<LdcInsnNode>()
++        assertTrue(constants.any { it.cst == "method_1$mapped" })
++        assertEquals(listOf(method.name, "method_1$mapped"), constants.mapNotNull { it.cst as? String })
++        assertTrue(output.getValue(storage).fields.any { it.name == "field_42" && it.desc == "I" })
++        val companion = output.getValue("$storage\$Companion").visibleAnnotations.single { it.desc == "Lkotlin/Metadata;" }
++        val companionMetadata = KotlinClassMetadata.readStrict(companion.header()) as KotlinClassMetadata.Class
++        assertEquals("field_42", companionMetadata.kmClass.properties.single { it.name == "count" }.fieldSignature?.name)
++    }
++
++    @Test
++    fun `局部委托属性只按真实宿主中的声明索引和属性名绑定`() {
++        val owner = "net/fabricmc/loom/test/unit/LocalOwner"
++        val raw = requireNotNull(javaClass.classLoader.getResourceAsStream("$owner.class")).use { it.readBytes() }
++        val output = ClassNode()
++        ClassReader(raw).accept(KotlinMetadataRemappingClassVisitor(object : Remapper(Opcodes.ASM9) {}, output), 0)
++        val locals = output.methods.flatMap { it.instructions.filterIsInstance<LdcInsnNode>() }
++        assertTrue(locals.any { it.cst == "<v#0>" })
++        val remapper = TinyRemapper.newRemapper().build()
++        try {
++            val environment = remapper.environment
++            val declarations = KotlinCallableDeclarations()
++            ClassReader(raw).accept(declarations.insertAnalyzeVisitor(true, environment.mrjVersion, owner, null, null), 0)
++            val references = KotlinCallableReferences(environment.remapper, environment, declarations)
++
++            fun property(
++                name: String,
++                signature: String,
++                host: String = owner,
++                kind: String = "PropertyReference0Impl",
++            ): List<String> {
++                val method = MethodNode(Opcodes.ACC_STATIC, "property", "()Ljava/lang/Object;", null, null)
++                val type = "kotlin/jvm/internal/$kind"
++                method.visitCode()
++                method.visitTypeInsn(Opcodes.NEW, type)
++                method.visitInsn(Opcodes.DUP)
++                method.visitLdcInsn(Type.getObjectType(host))
++                method.visitLdcInsn(name)
++                method.visitLdcInsn(signature)
++                method.visitInsn(Opcodes.ICONST_0)
++                method.visitMethodInsn(Opcodes.INVOKESPECIAL, type, "<init>", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V", false)
++                method.visitInsn(Opcodes.ARETURN)
++                method.visitMaxs(6, 0)
++                method.visitEnd()
++                references.remapConstructors(owner, method)
++                return method.instructions.filterIsInstance<LdcInsnNode>().mapNotNull { it.cst as? String }
++            }
++            assertEquals(listOf("ticket", "<v#0>"), property("ticket", "<v#0>"))
++            assertThrows(IllegalArgumentException::class.java) { property("other", "<v#0>") }
++            assertThrows(IllegalArgumentException::class.java) { property("ticket", "<v#1>") }
++            assertThrows(IllegalArgumentException::class.java) { property("ticket", "<v#0>", "other/Owner") }
++            assertThrows(IllegalArgumentException::class.java) { property("ticket", "<v#x>") }
++            assertThrows(IllegalArgumentException::class.java) { property("ticket", "<v#0>", kind = "FunctionReferenceImpl") }
++        } finally {
++            remapper.finish()
++        }
++    }
++
++    @Test
++    fun `同级重复声明与分析先后无关且输入类优先`() {
++        val owner = "net/fabricmc/loom/test/unit/LocalOwner"
++        val raw = requireNotNull(javaClass.classLoader.getResourceAsStream("$owner.class")).use { it.readBytes() }
++        val other =
++            ClassWriter(0).apply {
++                visit(Opcodes.V17, Opcodes.ACC_PUBLIC, owner, null, "java/lang/Object", null)
++                visitEnd()
++            }.toByteArray()
++        val remapper = TinyRemapper.newRemapper().build()
++        try {
++            val environment = remapper.environment
++            for (order in listOf(listOf(raw, other), listOf(other, raw))) {
++                val declarations = KotlinCallableDeclarations()
++                fun analyze(
++                    bytes: ByteArray,
++                    input: Boolean,
++                ) {
++                    ClassReader(bytes).accept(declarations.insertAnalyzeVisitor(input, environment.mrjVersion, owner, null, null), 0)
++                }
++                order.forEach { analyze(it, false) }
++                assertThrows(IllegalArgumentException::class.java) { declarations.localProperty(environment, owner, 0) }
++                analyze(raw, true)
++                analyze(raw, true)
++                analyze(other, false)
++                assertEquals("ticket", declarations.localProperty(environment, owner, 0))
++            }
++        } finally {
++            remapper.finish()
++        }
++    }
++
++    @Test
++    fun `多文件部件与属性引用按真实门面字段映射`(
++        @TempDir project: Path,
++    ) {
++        val facade = "fixture/Api"
++        val part = "fixture/Api__FirstKt"
++        val version = JvmMetadataVersion(2, 1, 0)
++        val field = JvmFieldSignature("count", "I")
++        val pkg =
++            KmPackage().apply {
++                properties +=
++                    KmProperty("count").apply {
++                        returnType = KmType().apply { classifier = KmClassifier.Class("kotlin/Int") }
++                        fieldSignature = field
++                    }
++            }
++
++        fun source(
++            owner: String,
++            header: Metadata,
++        ): Path {
++            val writer = ClassWriter(0)
++            writer.visit(Opcodes.V17, Opcodes.ACC_PUBLIC or Opcodes.ACC_FINAL, owner, null, "java/lang/Object", null)
++            writer.visitAnnotation("Lkotlin/Metadata;", true).apply {
++                visit("k", header.kind)
++                visit("mv", header.metadataVersion)
++                visit("xs", header.extraString)
++                visitArray("d1").apply {
++                    header.data1.forEach { visit(null, it) }
++                    visitEnd()
++                }
++                visitArray("d2").apply {
++                    header.data2.forEach { visit(null, it) }
++                    visitEnd()
++                }
++                visitEnd()
++            }
++            if (owner == facade) {
++                writer.visitField(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, field.name, field.descriptor, null, 42).visitEnd()
++            }
++            writer.visitEnd()
++            return Files.write(project.resolve(owner.substringAfterLast('/') + ".class"), writer.toByteArray())
++        }
++
++        val facadeFile = source(facade, KotlinClassMetadata.MultiFileClassFacade(listOf(part), version, 0).write())
++        val partFile = source(part, KotlinClassMetadata.MultiFileClassPart(pkg, facade, version, 0).write())
++        val remapper =
++            TinyRemapper
++                .newRemapper()
++                .withMappings {
++                    it.acceptClass(facade, "mapped/Api")
++                    it.acceptField(IMappingProvider.Member(facade, "count", "I"), "field_42")
++                }.extension(KotlinMetadataTinyRemapperExtensionImpl)
++                .build()
++        val output = ConcurrentHashMap<String, ClassNode>()
++        try {
++            remapper.readInputs(facadeFile, partFile)
++            remapper.apply { name, bytes -> output[name] = ClassNode().also { ClassReader(bytes).accept(it, 0) } }
++            val declarations = KotlinCallableDeclarations()
++            val environment = remapper.environment
++            fun analyze(
++                name: String,
++                path: Path,
++            ) {
++                ClassReader(Files.readAllBytes(path)).accept(declarations.insertAnalyzeVisitor(true, environment.mrjVersion, name, null, null), 0)
++            }
++            analyze(part, partFile)
++            assertThrows(IllegalArgumentException::class.java) { declarations.fieldOwner(environment, part, field) }
++            analyze(facade, facadeFile)
++            val references = KotlinCallableReferences(environment.remapper, environment, declarations)
++            val method = MethodNode(Opcodes.ACC_STATIC, "property", "()Ljava/lang/Object;", null, null)
++            val ref = "kotlin/jvm/internal/PropertyReference0Impl"
++            method.visitCode()
++            method.visitTypeInsn(Opcodes.NEW, ref)
++            method.visitInsn(Opcodes.DUP)
++            method.visitLdcInsn(Type.getObjectType(part))
++            method.visitLdcInsn("count")
++            method.visitLdcInsn("getCount()I")
++            method.visitInsn(Opcodes.ICONST_1)
++            method.visitMethodInsn(Opcodes.INVOKESPECIAL, ref, "<init>", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V", false)
++            method.visitInsn(Opcodes.ARETURN)
++            method.visitMaxs(6, 0)
++            method.visitEnd()
++            references.remapConstructors(part, method)
++            assertEquals(listOf("count", "getField_42()I"), method.instructions.filterIsInstance<LdcInsnNode>().mapNotNull { it.cst as? String })
++        } finally {
++            remapper.finish()
++        }
++        assertEquals("field_42", output.getValue("mapped/Api").fields.single().name)
++        val annotation = output.getValue(part).visibleAnnotations.single { it.desc == "Lkotlin/Metadata;" }
++        val parsed = KotlinClassMetadata.readStrict(annotation.header()) as KotlinClassMetadata.MultiFileClassPart
++        assertEquals("mapped/Api", parsed.facadeClassName)
++        val property = parsed.kmPackage.properties.single()
++        assertEquals("count", property.name)
++        assertEquals(JvmFieldSignature("field_42", "I"), property.fieldSignature)
++    }
++
++    @Test
++    fun `Java 继承字段按声明宿主映射虚拟 getter 且真实方法优先`(
++        @TempDir project: Path,
++    ) {
++        val parent = "fixture/Parent"
++        val child = "fixture/Child"
++        val caller = "fixture/References"
++        val reference = "kotlin/jvm/internal/PropertyReference1Impl"
++
++        fun write(
++            owner: String,
++            superName: String = "java/lang/Object",
++            body: ClassWriter.() -> Unit = {},
++        ): Path {
++            val bytes =
++                ClassWriter(0).apply {
++                    visit(Opcodes.V17, Opcodes.ACC_PUBLIC, owner, null, superName, null)
++                    body()
++                    visitEnd()
++                }.toByteArray()
++            return Files.write(project.resolve(owner.substringAfterLast('/') + ".class"), bytes)
++        }
++        val base =
++            write(parent) {
++                visitField(Opcodes.ACC_PUBLIC, "count", "I", null, null).visitEnd()
++                visitField(Opcodes.ACC_PUBLIC, "isReady", "Z", null, null).visitEnd()
++                visitField(Opcodes.ACC_PUBLIC, "value", "I", null, null).visitEnd()
++                visitField(Opcodes.ACC_PUBLIC, "secret", "I", null, null).visitEnd()
++                visitField(Opcodes.ACC_PRIVATE, "hidden", "I", null, null).visitEnd()
++                visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_NATIVE, "getValue", "()I", null, null).visitEnd()
++                visitMethod(Opcodes.ACC_PRIVATE or Opcodes.ACC_NATIVE, "getSecret", "()I", null, null).visitEnd()
++                visitMethod(Opcodes.ACC_PRIVATE or Opcodes.ACC_NATIVE, "getHidden", "()I", null, null).visitEnd()
++            }
++        val references =
++            write(caller) {
++                val sites =
++                    listOf(
++                        Triple(child, "count", "getCount()I"),
++                        Triple(child, "isReady", "isReady()Z"),
++                        Triple(child, "value", "getValue()I"),
++                        Triple(parent, "secret", "getSecret()I"),
++                    )
++                for ((owner, name, signature) in sites) {
++                    visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, name, "()Ljava/lang/Object;", null, null).apply {
++                        visitCode()
++                        visitTypeInsn(Opcodes.NEW, reference)
++                        visitInsn(Opcodes.DUP)
++                        visitLdcInsn(Type.getObjectType(owner))
++                        visitLdcInsn(name)
++                        visitLdcInsn(signature)
++                        visitInsn(Opcodes.ICONST_0)
++                        visitMethodInsn(
++                            Opcodes.INVOKESPECIAL,
++                            reference,
++                            "<init>",
++                            "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V",
++                            false,
++                        )
++                        visitInsn(Opcodes.ARETURN)
++                        visitMaxs(6, 0)
++                        visitEnd()
++                    }
++                }
++            }
++        fun accessor(
++            type: String,
++            field: String,
++            getter: String,
++            readField: Boolean,
++        ) = write(type, reference) {
++            visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null).apply {
++                visitCode()
++                visitVarInsn(Opcodes.ALOAD, 0)
++                visitLdcInsn(Type.getObjectType(child))
++                visitLdcInsn(field)
++                visitLdcInsn("$getter()I")
++                visitInsn(Opcodes.ICONST_0)
++                visitMethodInsn(Opcodes.INVOKESPECIAL, reference, "<init>", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V", false)
++                visitInsn(Opcodes.RETURN)
++                visitMaxs(5, 1)
++                visitEnd()
++            }
++            visitMethod(Opcodes.ACC_PUBLIC, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", null, null).apply {
++                visitCode()
++                visitVarInsn(Opcodes.ALOAD, 1)
++                visitTypeInsn(Opcodes.CHECKCAST, child)
++                if (readField) {
++                    visitFieldInsn(Opcodes.GETFIELD, child, field, "I")
++                } else {
++                    visitMethodInsn(Opcodes.INVOKEVIRTUAL, child, getter, "()I", false)
++                }
++                visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false)
++                visitInsn(Opcodes.ARETURN)
++                visitMaxs(1, 2)
++                visitEnd()
++            }
++        }
++        val remapper =
++            TinyRemapper
++                .newRemapper()
++                .withMappings {
++                    it.acceptField(IMappingProvider.Member(parent, "count", "I"), "field_123")
++                    it.acceptField(IMappingProvider.Member(parent, "isReady", "Z"), "isSelected")
++                    it.acceptField(IMappingProvider.Member(parent, "value", "I"), "field_789")
++                    it.acceptField(IMappingProvider.Member(parent, "secret", "I"), "field_900")
++                    it.acceptMethod(IMappingProvider.Member(parent, "getValue", "()I"), "method_456")
++                }.extension(KotlinMetadataTinyRemapperExtensionImpl)
++                .build()
++        val output = ClassNode()
++        val readers = ConcurrentHashMap<String, List<String>>()
++        try {
++            remapper.readClassPath(base, write(child, parent))
++            remapper.readInputs(
++                references,
++                accessor("fixture/ReadField", "value", "getValue", true),
++                accessor("fixture/ReadMethod", "value", "getValue", false),
++                accessor("fixture/PrivateCollision", "secret", "getSecret", true),
++            )
++            remapper.apply { name, bytes ->
++                if (name == caller) {
++                    ClassReader(bytes).accept(output, 0)
++                } else {
++                    val node = ClassNode().also { ClassReader(bytes).accept(it, 0) }
++                    val constructor = node.methods.single { it.name == "<init>" }
++                    readers[name] = constructor.instructions.filterIsInstance<LdcInsnNode>().mapNotNull { it.cst as? String }
++                }
++            }
++            val environment = remapper.environment
++            val declarations = KotlinCallableDeclarations()
++            val emptyReader = MethodNode(Opcodes.ACC_PUBLIC, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", null, null)
++            emptyReader.visitCode()
++            emptyReader.visitInsn(Opcodes.ACONST_NULL)
++            emptyReader.visitInsn(Opcodes.ARETURN)
++            emptyReader.visitMaxs(1, 2)
++            emptyReader.visitEnd()
++            assertThrows(IllegalArgumentException::class.java) {
++                declarations.field(environment, parent, JvmMethodSignature("getValue", "()I"), "value", listOf(emptyReader))
++            }
++            assertThrows(IllegalArgumentException::class.java) {
++                declarations.field(environment, parent, JvmMethodSignature("getHidden", "()I"), "hidden", emptyList())
++            }
++            assertThrows(IllegalArgumentException::class.java) {
++                declarations.field(environment, parent, JvmMethodSignature("getCount", "()I"), null, emptyList())
++            }
++        } finally {
++            remapper.finish()
++        }
++        val constants =
++            output.methods.associate { method ->
++                method.name to method.instructions.filterIsInstance<LdcInsnNode>().mapNotNull { it.cst as? String }
++            }
++        assertEquals(listOf("field_123", "getField_123()I"), constants.getValue("count"))
++        assertEquals(listOf("isSelected", "isSelected()Z"), constants.getValue("isReady"))
++        assertEquals(listOf("value", "method_456()I"), constants.getValue("value"))
++        assertEquals(listOf("field_900", "getField_900()I"), constants.getValue("secret"))
++        assertEquals(listOf("field_789", "getField_789()I"), readers.getValue("fixture/ReadField"))
++        assertEquals(listOf("value", "method_456()I"), readers.getValue("fixture/ReadMethod"))
++        assertEquals(listOf("field_900", "getField_900()I"), readers.getValue("fixture/PrivateCollision"))
++    }
++
++    @Test
++    fun `静态宿主与暂存签名独立于动态逻辑名并保留其他字符串用途`() {
++        val remapper =
++            object : Remapper(Opcodes.ASM9) {
++                override fun map(internalName: String) = if (internalName == "api/Input") "mapped/Input" else internalName
++
++                override fun mapMethodName(
++                    owner: String,
++                    name: String,
++                    descriptor: String,
++                ): String {
++                    assertEquals("api/Api", owner)
++                    assertEquals("read", name)
++                    assertEquals("(Lapi/Input;)I", descriptor)
++                    return "method_21"
++                }
++            }
++        val type = "kotlin/jvm/internal/FunctionReferenceImpl"
++        val signature = "read(Lapi/Input;)I"
++        val owner = Type.getObjectType("api/Api")
++        val method = MethodNode(Opcodes.ACC_STATIC, "wrap", "(Ljava/lang/String;I)Ljava/lang/String;", null, null)
++        method.visitCode()
++        method.visitLdcInsn(owner)
++        method.visitVarInsn(Opcodes.ASTORE, 2)
++        method.visitLdcInsn(signature)
++        method.visitVarInsn(Opcodes.ASTORE, 3)
++        method.visitLdcInsn("read")
++        method.visitVarInsn(Opcodes.ASTORE, 4)
++        for (nameSlot in listOf(0, 4)) {
++            method.visitTypeInsn(Opcodes.NEW, type)
++            method.visitInsn(Opcodes.DUP)
++            method.visitInsn(Opcodes.ICONST_1)
++            method.visitVarInsn(Opcodes.ALOAD, 2)
++            method.visitVarInsn(Opcodes.ALOAD, nameSlot)
++            method.visitVarInsn(Opcodes.ALOAD, 3)
++            method.visitVarInsn(Opcodes.ILOAD, 1)
++            method.visitMethodInsn(Opcodes.INVOKESPECIAL, type, "<init>", "(ILjava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V", false)
++            method.visitInsn(Opcodes.POP)
++        }
++        method.visitVarInsn(Opcodes.ALOAD, 3)
++        method.visitInsn(Opcodes.ARETURN)
++        method.visitMaxs(7, 5)
++        method.visitEnd()
++        KotlinCallableReferences(remapper).remapConstructors("api/Wrapper", method)
++        val mapped = "method_21(Lmapped/Input;)I"
++        val constants = method.instructions.filterIsInstance<LdcInsnNode>().map { it.cst }
++        assertEquals(listOf(owner, signature, "read", mapped, "method_21", mapped), constants)
++        assertEquals(Opcodes.ALOAD, method.instructions.last.previous.opcode)
++    }
++
++    @Test
++    fun `签名与原始形参合流不能被常量覆盖，同值分支在调用点保留强转和标志`() {
++        val mapper =
++            object : Remapper(Opcodes.ASM9) {
++                override fun mapMethodName(
++                    owner: String,
++                    name: String,
++                    descriptor: String,
++                ) = if (owner == "api/Api" && name == "read" && descriptor == "()I") "method_21" else name
++            }
++        val type = "kotlin/jvm/internal/FunctionReferenceImpl"
++        fun factory(initial: String?): MethodNode {
++            val body = MethodNode(Opcodes.ACC_STATIC, "make", "(Ljava/lang/String;ZI)Ljava/lang/Object;", null, null)
++            body.visitCode()
++            if (initial != null) {
++                body.visitLdcInsn(initial)
++                body.visitVarInsn(Opcodes.ASTORE, 0)
++            }
++            val merge = Label()
++            body.visitVarInsn(Opcodes.ILOAD, 1)
++            body.visitJumpInsn(Opcodes.IFEQ, merge)
++            body.visitLdcInsn("read()I")
++            body.visitVarInsn(Opcodes.ASTORE, 0)
++            body.visitLabel(merge)
++            body.visitTypeInsn(Opcodes.NEW, type)
++            body.visitInsn(Opcodes.DUP)
++            body.visitInsn(Opcodes.ICONST_1)
++            body.visitLdcInsn(Type.getObjectType("api/Api"))
++            body.visitLdcInsn("read")
++            body.visitVarInsn(Opcodes.ALOAD, 0)
++            body.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/String")
++            body.visitVarInsn(Opcodes.ILOAD, 2)
++            body.visitMethodInsn(Opcodes.INVOKESPECIAL, type, "<init>", "(ILjava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V", false)
++            body.visitInsn(Opcodes.ARETURN)
++            body.visitMaxs(7, 3)
++            body.visitEnd()
++            return body
++        }
++        for (initial in listOf(null, "other()I")) {
++            val ambiguous = factory(initial)
++            val original = ambiguous.instructions.toList()
++            assertThrows(IllegalArgumentException::class.java) {
++                KotlinCallableReferences(mapper).remapConstructors("api/Wrapper", ambiguous)
++            }
++            assertEquals(original, ambiguous.instructions.toList())
++        }
++        val same = factory("read()I")
++        KotlinCallableReferences(mapper).remapConstructors("api/Wrapper", same)
++        Analyzer(BasicVerifier()).analyze("api/Wrapper", same)
++        val constants = same.instructions.filterIsInstance<LdcInsnNode>().mapNotNull { it.cst as? String }
++        assertEquals(listOf("read()I", "read()I", "read", "method_21", "method_21()I"), constants)
++        assertTrue(same.instructions.any { it.opcode == Opcodes.CHECKCAST })
++        assertEquals(Opcodes.ILOAD, same.instructions.last.previous.previous.opcode)
++    }
++
++    @Test
++    fun `旧式声明容器的 Class 参数按来源解析，布尔属性名与改名后的 getter 保持独立`() {
++        val mapper =
++            object : Remapper(Opcodes.ASM9) {
++                override fun mapMethodName(
++                    owner: String,
++                    name: String,
++                    descriptor: String,
++                ): String {
++                    assertEquals("api/Bean", owner)
++                    assertEquals("isReady", name)
++                    assertEquals("()Z", descriptor)
++                    return "method_42"
++                }
++            }
++        for (property in listOf(false, true)) {
++            val type = "kotlin/jvm/internal/" + if (property) "MutablePropertyReference1Impl" else "FunctionReferenceImpl"
++            val method = MethodNode(Opcodes.ACC_STATIC, "wrap", "()Ljava/lang/Object;", null, null)
++            method.visitCode()
++            method.visitLdcInsn(Type.getObjectType("api/Bean"))
++            method.visitVarInsn(Opcodes.ASTORE, 0)
++            method.visitTypeInsn(Opcodes.NEW, type)
++            method.visitInsn(Opcodes.DUP)
++            if (!property) method.visitInsn(Opcodes.ICONST_1)
++            method.visitVarInsn(Opcodes.ALOAD, 0)
++            method.visitMethodInsn(
++                Opcodes.INVOKESTATIC,
++                "kotlin/jvm/internal/Reflection",
++                "getOrCreateKotlinClass",
++                "(Ljava/lang/Class;)Lkotlin/reflect/KClass;",
++                false,
++            )
++            method.visitLdcInsn("isReady")
++            method.visitLdcInsn("isReady()Z")
++            val prefix = if (property) "(" else "(I"
++            method.visitMethodInsn(
++                Opcodes.INVOKESPECIAL,
++                type,
++                "<init>",
++                prefix + "Lkotlin/reflect/KDeclarationContainer;Ljava/lang/String;Ljava/lang/String;)V",
++                false,
++            )
++            method.visitInsn(Opcodes.ARETURN)
++            method.visitMaxs(6, 1)
++            method.visitEnd()
++            KotlinCallableReferences(mapper).remapConstructors("api/Wrapper", method)
++            Analyzer(BasicVerifier()).analyze("api/Wrapper", method)
++            val constants = method.instructions.filterIsInstance<LdcInsnNode>().mapNotNull { it.cst as? String }
++            assertEquals(listOf(if (property) "isReady" else "method_42", "method_42()Z"), constants)
++        }
++    }
++
++    @Test
++    fun `动态宿主不能猜测目标方法名但签名中的类仍需重映射`() {
++        val remapper =
++            object : Remapper(Opcodes.ASM9) {
++                override fun map(internalName: String) = if (internalName == "api/Input") "mapped/Input" else internalName
++
++                override fun mapMethodName(
++                    owner: String,
++                    name: String,
++                    descriptor: String,
++                ): String = error("动态宿主没有静态成员的映射依据")
++            }
++        val method = MethodNode(Opcodes.ACC_STATIC, "wrap", "(Ljava/lang/Class;)Ljava/lang/Object;", null, null)
++        val type = "kotlin/jvm/internal/FunctionReferenceImpl"
++        method.visitCode()
++        method.visitTypeInsn(Opcodes.NEW, type)
++        method.visitInsn(Opcodes.DUP)
++        method.visitInsn(Opcodes.ICONST_1)
++        method.visitVarInsn(Opcodes.ALOAD, 0)
++        method.visitLdcInsn("read")
++        method.visitLdcInsn("read(Lapi/Input;)I")
++        method.visitInsn(Opcodes.ICONST_0)
++        method.visitMethodInsn(Opcodes.INVOKESPECIAL, type, "<init>", "(ILjava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V", false)
++        method.visitInsn(Opcodes.ARETURN)
++        method.visitMaxs(7, 1)
++        method.visitEnd()
++        KotlinCallableReferences(remapper).remapConstructors("api/Wrapper", method)
++        assertEquals(listOf("read", "read(Lmapped/Input;)I"), method.instructions.filterIsInstance<LdcInsnNode>().map { it.cst })
++        val dynamic = MethodNode(Opcodes.ACC_STATIC, "wrap", "(Ljava/lang/Class;Ljava/lang/String;I)Ljava/lang/Object;", null, null)
++        dynamic.visitCode()
++        dynamic.visitTypeInsn(Opcodes.NEW, type)
++        dynamic.visitInsn(Opcodes.DUP)
++        dynamic.visitInsn(Opcodes.ICONST_1)
++        dynamic.visitVarInsn(Opcodes.ALOAD, 0)
++        dynamic.visitVarInsn(Opcodes.ALOAD, 1)
++        dynamic.visitLdcInsn("read(Lapi/Input;)I")
++        dynamic.visitVarInsn(Opcodes.ILOAD, 2)
++        dynamic.visitMethodInsn(Opcodes.INVOKESPECIAL, type, "<init>", "(ILjava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V", false)
++        dynamic.visitInsn(Opcodes.ARETURN)
++        dynamic.visitMaxs(7, 3)
++        dynamic.visitEnd()
++        KotlinCallableReferences(remapper).remapConstructors("api/Wrapper", dynamic)
++        assertEquals("read(Lmapped/Input;)I", dynamic.instructions.filterIsInstance<LdcInsnNode>().single().cst)
++    }
++
++    private fun AnnotationNode.header(): Metadata {
++        val entries = values.chunked(2).associate { it[0] as String to it[1] }
++        return Metadata(
++            kind = entries["k"] as? Int,
++            metadataVersion = (entries.getValue("mv") as List<*>).map { it as Int }.toIntArray(),
++            data1 = (entries.getValue("d1") as List<*>).map { it as String }.toTypedArray(),
++            data2 = (entries.getValue("d2") as List<*>).map { it as String }.toTypedArray(),
++            extraString = entries["xs"] as? String,
++            extraInt = entries["xi"] as? Int,
++        )
++    }
++
++    @Test
++    fun `仅更新引用目标且保留普通字符串和逻辑名`() {
++        val remapper =
++            object : Remapper(Opcodes.ASM9) {
++                override fun mapMethodName(
++                    owner: String,
++                    name: String,
++                    descriptor: String,
++                ) = if (owner == "api/Target" && name == "getFoo" && descriptor == "()I") "method_4" else name
++            }
++        val output = ClassNode()
++        val visitor = KotlinMetadataRemappingClassVisitor(remapper, output)
++        visitor.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "api/Adapter", null, "java/lang/Object", null)
++        val method = requireNotNull(visitor.visitMethod(0, "getFunctionDelegate", "()Ljava/lang/Object;", null, null))
++        val ref = "kotlin/jvm/internal/PropertyReference1Impl"
++        method.visitCode()
++        method.visitLdcInsn("getFoo()I")
++        method.visitInsn(Opcodes.POP)
++        method.visitTypeInsn(Opcodes.NEW, ref)
++        method.visitInsn(Opcodes.DUP)
++        method.visitLdcInsn(Type.getObjectType("api/Target"))
++        method.visitLdcInsn("foo")
++        method.visitLdcInsn("getFoo()I")
++        method.visitInsn(Opcodes.ICONST_0)
++        method.visitMethodInsn(Opcodes.INVOKESPECIAL, ref, "<init>", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V", false)
++        method.visitInsn(Opcodes.ARETURN)
++        method.visitMaxs(6, 1)
++        method.visitEnd()
++        visitor.visitEnd()
++        val constants = output.methods.single().instructions.filterIsInstance<LdcInsnNode>().map { it.cst }
++        assertEquals(listOf("getFoo()I", Type.getObjectType("api/Target"), "foo", "method_4()I"), constants)
++    }
++
++    @Test
++    fun `重写声明载荷保留逻辑包扩展字符串与版本字段`() {
++        val source = ClassNode()
++        val path = "net/fabricmc/loom/test/unit/KotlinListener.class"
++        requireNotNull(javaClass.classLoader.getResourceAsStream(path)).use { ClassReader(it).accept(source, 0) }
++        val annotation = source.visibleAnnotations.single { it.desc == "Lkotlin/Metadata;" }
++        annotation.visit("pn", "original.logical")
++        annotation.visit("xs", "source-extra")
++        val original = annotation.values.chunked(2).associate { it[0] to it[1] }
++        val output = ClassNode()
++        val remapper =
++            object : Remapper(Opcodes.ASM9) {
++                override fun map(internalName: String) =
++                    if (internalName == "net/fabricmc/loom/test/unit/ReloadInput") "mapped/Input" else internalName
++            }
++        source.accept(KotlinMetadataRemappingClassVisitor(remapper, output))
++        val result = output.visibleAnnotations.single { it.desc == "Lkotlin/Metadata;" }
++        val fields = result.values.chunked(2).associate { it[0] to it[1] }
++        for (key in listOf("mv", "xi", "pn", "xs")) {
++            assertEquals(original.getValue(key), fields.getValue(key))
++        }
++        val metadata = KotlinClassMetadata.readStrict(result.header()) as KotlinClassMetadata.Class
++        val declaration = metadata.kmClass.functions.single { it.name == "reload" }
++        assertEquals("(Lmapped/Input;)Ljava/lang/Runnable;", declaration.signature?.descriptor)
++    }
++
++    @Test
++    fun `旧引用按三个访问器的返回值绑定目标`() {
++        val output = ClassNode()
++        val remapper =
++            object : Remapper(Opcodes.ASM9) {
++                override fun mapMethodName(
++                    owner: String,
++                    name: String,
++                    descriptor: String,
++                ) = if (owner == "api/Target" && name == "reload" && descriptor == "()V") "method_9" else name
++            }
++        val visitor = KotlinMetadataRemappingClassVisitor(remapper, output)
++        visitor.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "api/Reference", null, "kotlin/jvm/internal/FunctionReference", null)
++        for ((key, literal) in listOf("getSignature" to "reload()V", "getName" to "reload")) {
++            val method = requireNotNull(visitor.visitMethod(Opcodes.ACC_PUBLIC, key, "()Ljava/lang/String;", null, null))
++            method.visitCode()
++            method.visitLdcInsn(literal)
++            method.visitInsn(Opcodes.ARETURN)
++            method.visitMaxs(1, 1)
++            method.visitEnd()
++        }
++        val desc = "()Lkotlin/reflect/KDeclarationContainer;"
++        val owner = requireNotNull(visitor.visitMethod(Opcodes.ACC_PUBLIC, "getOwner", desc, null, null))
++        owner.visitCode()
++        owner.visitLdcInsn(Type.getObjectType("api/Target"))
++        owner.visitMethodInsn(
++            Opcodes.INVOKESTATIC,
++            "kotlin/jvm/internal/Reflection",
++            "getOrCreateKotlinClass",
++            "(Ljava/lang/Class;)Lkotlin/reflect/KClass;",
++            false,
++        )
++        owner.visitInsn(Opcodes.ARETURN)
++        owner.visitMaxs(1, 1)
++        owner.visitEnd()
++        visitor.visitEnd()
++        val constants = output.methods.associate { it.name to it.instructions.filterIsInstance<LdcInsnNode>().single().cst }
++        assertEquals("method_9()V", constants.getValue("getSignature"))
++        assertEquals("method_9", constants.getValue("getName"))
++    }
++}
+diff --git a/src/test/kotlin/net/fabricmc/loom/test/unit/KotlinModuleRemappingTest.kt b/src/test/kotlin/net/fabricmc/loom/test/unit/KotlinModuleRemappingTest.kt
+new file mode 100644
+index 00000000..8246f04e
+--- /dev/null
++++ b/src/test/kotlin/net/fabricmc/loom/test/unit/KotlinModuleRemappingTest.kt
+@@ -0,0 +1,315 @@
++/*
++ * This file is part of fabric-loom, licensed under the MIT License (MIT).
++ *
++ * Copyright (c) 2026 FabricMC
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++package net.fabricmc.loom.test.unit
++
++import com.google.protobuf.CodedOutputStream
++import net.fabricmc.loom.configuration.mods.JarSplitter
++import net.fabricmc.loom.kotlin.remapping.KotlinMetadataTinyRemapperExtensionImpl
++import net.fabricmc.loom.kotlin.remapping.KotlinModuleResourceRemapper
++import net.fabricmc.loom.kotlin.remapping.readKotlinHeader
++import net.fabricmc.loom.util.Constants
++import net.fabricmc.loom.util.kotlin.KotlinRemapperClassloader
++import net.fabricmc.tinyremapper.NonClassCopyMode
++import net.fabricmc.tinyremapper.OutputConsumerPath
++import net.fabricmc.tinyremapper.TinyRemapper
++import org.junit.jupiter.api.Assertions.assertArrayEquals
++import org.junit.jupiter.api.Assertions.assertEquals
++import org.junit.jupiter.api.Assertions.assertThrows
++import org.junit.jupiter.api.Test
++import org.junit.jupiter.api.io.TempDir
++import org.objectweb.asm.ClassReader
++import org.objectweb.asm.ClassWriter
++import org.objectweb.asm.Opcodes
++import org.objectweb.asm.commons.Remapper
++import org.objectweb.asm.tree.ClassNode
++import java.io.ByteArrayOutputStream
++import java.io.IOException
++import java.nio.ByteBuffer
++import java.nio.file.Files
++import java.nio.file.Path
++import java.util.jar.Attributes
++import java.util.jar.JarOutputStream
++import java.util.jar.Manifest
++import java.util.zip.ZipEntry
++import java.util.zip.ZipFile
++import kotlin.metadata.KmPackage
++import kotlin.metadata.jvm.JvmMetadataVersion
++import kotlin.metadata.jvm.KmModule
++import kotlin.metadata.jvm.KmPackageParts
++import kotlin.metadata.jvm.KotlinClassMetadata
++import kotlin.metadata.jvm.KotlinModuleMetadata
++import kotlin.metadata.jvm.UnstableMetadataApi
++
++@OptIn(UnstableMetadataApi::class)
++class KotlinModuleRemappingTest {
++    @TempDir
++    lateinit var directory: Path
++
++    private val version = JvmMetadataVersion(2, 1, 0)
++    private val modulePath = "META-INF/entries.kotlin_module"
++
++    @Test
++    fun `显式逻辑包中单文件宿主排在异包多文件部件之前仍保留逐行门面号`() {
++        val pkg = KmPackage()
++        val input = KmModule().apply {
++            packageParts["api"] = KmPackageParts(mutableListOf("old/A"), linkedMapOf("old/P" to "old/F"))
++        }
++        val before = KotlinModuleMetadata(input, version).write()
++        writeClass(directory, "old/A", KotlinClassMetadata.FileFacade(pkg, version, 0).write(), "api")
++        writeClass(directory, "old/P", KotlinClassMetadata.MultiFileClassPart(pkg, "old/F", version, 0).write(), "api")
++        writeClass(directory, "old/F", KotlinClassMetadata.MultiFileClassFacade(listOf("old/P"), version, 0).write(), "api")
++        val mapped = KotlinModuleResourceRemapper(directory).remapModule(
++            before,
++            object : Remapper(Opcodes.ASM9) {
++                override fun map(internalName: String): String =
++                    when (internalName) {
++                        "old/A" -> "a/A"
++                        "old/P" -> "z/P"
++                        "old/F" -> "z/F"
++                        else -> internalName
++                    }
++            },
++        )
++        val actual = KotlinModuleMetadata.read(mapped).kmModule.packageParts.getValue("api")
++        assertEquals(listOf("a/A"), actual.fileFacades)
++        assertEquals(mapOf("z/P" to "z/F"), actual.multiFileClassParts)
++    }
++
++    @Test
++    fun `拆包按实际宿主分别交付完整模块并拒绝跨侧门面`() {
++        val module = KmModule().apply {
++            packageParts["api"] =
++                KmPackageParts(mutableListOf("api/A", "api/B"), linkedMapOf("api/P" to "api/F"))
++        }
++        val bytes = KotlinModuleMetadata(module, version).write()
++        val common = directory.resolve("common.jar")
++        val client = directory.resolve("client.jar")
++        val source = directory.resolve("all.jar")
++        val file = KotlinClassMetadata.FileFacade(KmPackage(), version, 0).write()
++        writeClass(directory, "api/A", file)
++        writeClass(directory, "api/B", file)
++        writeClass(directory, "api/P", KotlinClassMetadata.MultiFileClassPart(KmPackage(), "api/F", version, 0).write())
++        writeClass(directory, "api/F", KotlinClassMetadata.MultiFileClassFacade(listOf("api/P"), version, 0).write())
++        fun split(entries: String) {
++            val manifest = Manifest().apply {
++                mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
++                mainAttributes.putValue(Constants.Manifest.SPLIT_ENV, "true")
++                mainAttributes.putValue(Constants.Manifest.CLIENT_ENTRIES, entries)
++            }
++            JarOutputStream(Files.newOutputStream(source), manifest).use { jar ->
++                for (name in listOf("api/A", "api/B", "api/P", "api/F")) {
++                    jar.putNextEntry(ZipEntry("$name.class"))
++                    Files.copy(directory.resolve("$name.class"), jar)
++                    jar.closeEntry()
++                }
++                jar.putNextEntry(ZipEntry(modulePath))
++                jar.write(bytes)
++                jar.closeEntry()
++            }
++            JarSplitter(source).split(common, client)
++        }
++        fun actual(file: Path) = ZipFile(file.toFile()).use { zip ->
++            val data = zip.getInputStream(requireNotNull(zip.getEntry(modulePath))).use { it.readBytes() }
++            KotlinModuleMetadata.read(data).kmModule.packageParts.getValue("api")
++        }
++        split("api/B.class;api/P.class;api/F.class")
++        assertEquals(listOf("api/A"), actual(common).fileFacades)
++        assertEquals(emptyMap<String, String>(), actual(common).multiFileClassParts)
++        assertEquals(listOf("api/B"), actual(client).fileFacades)
++        assertEquals(mapOf("api/P" to "api/F"), actual(client).multiFileClassParts)
++        assertThrows(IOException::class.java) { split("api/P.class") }
++        assertEquals(mapOf("api/P" to "api/F"), actual(client).multiFileClassParts)
++    }
++
++    @Test
++    fun `两个重映射入口同步替换服务名与实现且保留注释`() {
++        val source = Files.createDirectories(directory.resolve("services"))
++        val service = source.resolve("META-INF/services/api.Reader")
++        Files.createDirectories(service.parent)
++        Files.writeString(service, "# impl.Old\n  impl.Old  # impl.Old\n")
++        val selection = "impl/Old.class;META-INF/services/api.Reader;pack.json"
++        val manifest = Manifest().apply {
++            mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
++            mainAttributes.putValue(Constants.Manifest.CLIENT_ENTRIES, selection)
++        }
++        Files.newOutputStream(source.resolve(Constants.Manifest.PATH)).use { manifest.write(it) }
++        writeClass(source, "impl/Old", KotlinClassMetadata.FileFacade(KmPackage(), version, 0).write())
++        for (mode in listOf(NonClassCopyMode.UNCHANGED, NonClassCopyMode.FIX_META_INF)) {
++            val output = Files.createDirectories(directory.resolve(mode.name))
++            val tiny = TinyRemapper.newRemapper().withMappings {
++                it.acceptClass("api/Reader", "api/R")
++                it.acceptClass("impl/Old", "impl/New")
++            }.build()
++            try {
++                tiny.readInputs(source)
++                OutputConsumerPath.Builder(output).build().use {
++                    KotlinRemapperClassloader.copyNonClassFiles(it, source, mode, tiny, null)
++                    tiny.apply(it)
++                }
++                val marked = KotlinRemapperClassloader.mapClientEntry("impl/Old.class", tiny)
++                assertEquals("impl/New.class", marked)
++                assertEquals(true, Files.isRegularFile(output.resolve(marked)))
++                val result = Files.newInputStream(output.resolve(Constants.Manifest.PATH)).use { Manifest(it) }
++                if (mode == NonClassCopyMode.UNCHANGED) {
++                    // remapJar 在最后写入任务清单，清单属性和标类动作均须使用同一映射。
++                    result.mainAttributes.putValue(Constants.Manifest.CLIENT_ENTRIES, selection)
++                    KotlinRemapperClassloader.mapClientEntries(result) { KotlinRemapperClassloader.mapClientEntry(it, tiny) }
++                }
++                assertEquals(
++                    "$marked;META-INF/services/api.R;pack.json",
++                    result.mainAttributes.getValue(Constants.Manifest.CLIENT_ENTRIES),
++                )
++            } finally {
++                tiny.finish()
++            }
++            assertEquals(listOf("# impl.Old", "  impl.New  # impl.Old"), Files.readAllLines(output.resolve("META-INF/services/api.R")))
++            assertEquals(false, Files.exists(output.resolve("META-INF/services/api.Reader")))
++        }
++    }
++
++    @Test
++    fun `两个资源复制模式使用实际类映射并保留逻辑包和模块扩展`() {
++        val input = Files.createDirectories(directory.resolve("input"))
++        val facade = "old/Facade"
++        val part = "old/Part"
++        val metadata =
++            KmModule().apply {
++                packageParts["old"] = KmPackageParts(mutableListOf("old/ImplicitKt", "old/ExplicitKt"), linkedMapOf(part to facade))
++                packageParts["logical"] = KmPackageParts(mutableListOf("old/OtherKt"), linkedMapOf())
++            }
++        val extension = ByteArrayOutputStream()
++        CodedOutputStream.newInstance(extension).apply {
++            writeByteArray(100, byteArrayOf(3, 7, 9))
++            flush()
++        }
++        val bytes = KotlinModuleMetadata(metadata, version).write() + extension.toByteArray()
++        ByteBuffer.wrap(bytes).putInt(16, 1)
++        Files.createDirectories(input.resolve("META-INF"))
++        Files.write(input.resolve(modulePath), bytes)
++        val file = KotlinClassMetadata.FileFacade(KmPackage(), version, 0).write()
++        writeClass(input, "old/ImplicitKt", file)
++        writeClass(input, "old/ExplicitKt", file, "old")
++        writeClass(input, "old/OtherKt", file, "logical")
++        writeClass(input, part, KotlinClassMetadata.MultiFileClassPart(KmPackage(), facade, version, 0).write())
++        writeClass(input, facade, KotlinClassMetadata.MultiFileClassFacade(listOf(part), version, 0).write())
++
++        for (mode in listOf(NonClassCopyMode.UNCHANGED, NonClassCopyMode.FIX_META_INF)) {
++            val destination = Files.createDirectories(directory.resolve(mode.name))
++            val tiny =
++                TinyRemapper
++                    .newRemapper()
++                    .withMappings {
++                        it.acceptClass("old/ImplicitKt", "new/First")
++                        it.acceptClass("old/ExplicitKt", "new/Second")
++                        it.acceptClass("old/OtherKt", "new/Third")
++                        it.acceptClass(part, "new/P")
++                        it.acceptClass(facade, "new/F")
++                    }.extension(KotlinMetadataTinyRemapperExtensionImpl)
++                    .build()
++            try {
++                tiny.readInputs(input)
++                OutputConsumerPath.Builder(destination).build().use { output ->
++                    val resource = KotlinMetadataTinyRemapperExtensionImpl.moduleRemapper(input)
++                    output.addNonClassFiles(input, tiny, listOf(resource) + mode.remappers)
++                    tiny.apply(output)
++                }
++            } finally {
++                tiny.finish()
++            }
++
++            val result = Files.readAllBytes(destination.resolve(modulePath))
++            assertArrayEquals(bytes.copyOf(20), result.copyOf(20))
++            assertArrayEquals(extension.toByteArray(), result.copyOfRange(20, 20 + extension.size()))
++            val packages = KotlinModuleMetadata.read(result).kmModule.packageParts
++            assertEquals(setOf("new", "old", "logical"), packages.keys)
++            assertEquals(listOf("new/First"), packages.getValue("new").fileFacades)
++            assertEquals(listOf("new/Second"), packages.getValue("old").fileFacades)
++            assertEquals(listOf("new/Third"), packages.getValue("logical").fileFacades)
++            assertEquals(mapOf("new/P" to "new/F"), packages.getValue("new").multiFileClassParts)
++            assertEquals("new/F", header(destination, "new/P").extraString)
++            assertEquals("old", header(destination, "new/Second").packageName)
++            assertEquals("logical", header(destination, "new/Third").packageName)
++        }
++    }
++
++    @Test
++    fun `无映射原样保留并拒绝重名宿主与无法编码的跨包门面`() {
++        val module =
++            KmModule().apply {
++                packageParts["source"] =
++                    KmPackageParts(mutableListOf("source/A", "source/B"), linkedMapOf("source/Part" to "source/Facade"))
++            }
++        val bytes = KotlinModuleMetadata(module, version).write()
++        val resources = KotlinModuleResourceRemapper(directory)
++        fun map(names: Map<String, String>): ByteArray =
++            resources.remapModule(
++                bytes,
++                object : Remapper(Opcodes.ASM9) {
++                    override fun map(internalName: String): String = names[internalName] ?: internalName
++                },
++            )
++        assertArrayEquals(bytes, map(emptyMap()))
++        assertThrows(IllegalArgumentException::class.java) { map(mapOf("source/A" to "source/B")) }
++        assertThrows(IllegalArgumentException::class.java) { map(mapOf("source/Facade" to "other/Facade")) }
++    }
++
++    private fun writeClass(
++        root: Path,
++        owner: String,
++        header: Metadata,
++        logical: String = "",
++    ) {
++        val writer = ClassWriter(0)
++        writer.visit(Opcodes.V17, Opcodes.ACC_PUBLIC or Opcodes.ACC_FINAL, owner, null, "java/lang/Object", null)
++        writer.visitAnnotation("Lkotlin/Metadata;", true).apply {
++            visit("k", header.kind)
++            visit("mv", header.metadataVersion)
++            visit("xs", header.extraString)
++            if (logical.isNotEmpty()) visit("pn", logical)
++            visitArray("d1").apply {
++                header.data1.forEach { visit(null, it) }
++                visitEnd()
++            }
++            visitArray("d2").apply {
++                header.data2.forEach { visit(null, it) }
++                visitEnd()
++            }
++            visitEnd()
++        }
++        writer.visitEnd()
++        val path = root.resolve("$owner.class")
++        Files.createDirectories(path.parent)
++        Files.write(path, writer.toByteArray())
++    }
++
++    private fun header(
++        root: Path,
++        owner: String,
++    ): Metadata {
++        val node = ClassNode()
++        ClassReader(Files.readAllBytes(root.resolve("$owner.class"))).accept(node, ClassReader.SKIP_CODE)
++        return requireNotNull(node.visibleAnnotations.single { it.desc == "Lkotlin/Metadata;" }.readKotlinHeader())
++    }
++}
