@@ -1,13 +1,13 @@
 {
   "format": 1,
   "upstream": "026ce8305cb7eabc85d918d9be99d6ba95a0900b",
-  "packaging": "c9b0fb40236ef0bc98d34284caa2f6518f4b479e",
-  "quilt_tree": "7ed9fe51aca80f28bb4515d411283d8c16711556",
-  "view_parent": "63daa87ca1d92ec21860d7664fddbe54a8e3ef4f",
-  "view_end": "09cfdd0da3178c713747d81253e537f3216858ac",
-  "metadata_end": "09cfdd0da3178c713747d81253e537f3216858ac",
+  "packaging": "de3aa0d8ebb3a36a79cc8c5663b620c9c4e9675a",
+  "quilt_tree": "1d406c353a097c3435ac912b99e124d4a5a51b76",
+  "view_parent": "04ec2f5b2a2323c8d9d752b9268ef162bb19c646",
+  "view_end": "2d165e02f1211d99a16d635ae591166e70d66e4f",
+  "metadata_end": "2d165e02f1211d99a16d635ae591166e70d66e4f",
   "view_items": [
-    "0162-kotlin-platform-alias.patch"
+    "0163-kotlin-remap-format.patch"
   ],
   "overlays": {
     ".github/release.yml": [
@@ -155,6 +155,13 @@
       [
         "100644",
         "0bdda6cd22d95855e8d3df6b803ff2f59461a4c0"
+      ]
+    ],
+    ".upstream/releases/wcpe-v1.17.27.md": [
+      null,
+      [
+        "100644",
+        "e16a48d30612937a616bc78ff2cdedfcbd0b3bc7"
       ]
     ],
     "AGENTS.md": [
