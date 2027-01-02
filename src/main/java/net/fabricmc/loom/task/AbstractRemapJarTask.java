@@ -77,6 +77,7 @@ import net.fabricmc.loom.util.ModPlatform;
 import net.fabricmc.loom.util.ZipReprocessorUtil;
 import net.fabricmc.loom.util.ZipUtils;
 import net.fabricmc.loom.util.gradle.SourceSetHelper;
+import net.fabricmc.loom.util.kotlin.KotlinRemapperClassloader;
 import net.fabricmc.loom.util.service.ScopedServiceFactory;
 
 @DisableCachingByDefault(because = "Jar task cannot be cached")
@@ -286,6 +287,11 @@ public abstract class AbstractRemapJarTask extends Jar {
 		// for remapping as it might be missing some files added manually to this task.
 		protected abstract void execute(Path inputFile) throws IOException;
 
+		/** 源码归档按原路径交付，二进制归档按 Tiny 对类与服务的映射交付. */
+		protected String clientEntry(String path) {
+			return path;
+		}
+
 		protected void modifyJarManifest() throws IOException {
 			int count = ZipUtils.transform(outputFile, Map.of(Constants.Manifest.PATH, bytes -> {
 				var manifest = new Manifest(new ByteArrayInputStream(bytes));
@@ -301,6 +307,8 @@ public abstract class AbstractRemapJarTask extends Jar {
 					manifest.getMainAttributes().putValue(Constants.Manifest.MAPPING_NAMESPACE, getParameters().getTargetNamespace().get());
 				}
 
+				// 输入清单与任务属性合并后才能取得最终清单，选择器仍处于输入命名空间。
+				KotlinRemapperClassloader.mapClientEntries(manifest, this::clientEntry);
 				ByteArrayOutputStream out = new ByteArrayOutputStream();
 				manifest.write(out);
 				return out.toByteArray();

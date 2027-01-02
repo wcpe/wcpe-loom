@@ -86,6 +86,7 @@ import net.fabricmc.loom.util.ZipUtils;
 import net.fabricmc.loom.util.cache.AtomicFiles;
 import net.fabricmc.loom.util.fmj.FabricModJsonFactory;
 import net.fabricmc.loom.util.fmj.FabricModJsonUtils;
+import net.fabricmc.loom.util.kotlin.KotlinRemapperClassloader;
 import net.fabricmc.loom.util.service.ScopedServiceFactory;
 import net.fabricmc.loom.util.service.ServiceFactory;
 import net.fabricmc.tinyremapper.OutputConsumerPath;
@@ -319,14 +320,20 @@ public abstract class RemapJarTask extends AbstractRemapJarTask {
 			// 改成「先在私有临时文件里生成完整 jar，再 move 落位」后同样保证旧内容不会残留。
 			AtomicFiles.publish(outputFile, tmp -> {
 				try (OutputConsumerPath outputConsumer = new OutputConsumerPath.Builder(tmp).build()) {
-					outputConsumer.addNonClassFiles(inputFile);
+					tinyRemapperService.copyNonClassFiles(outputConsumer, inputFile);
 					tinyRemapper.apply(outputConsumer, tinyRemapperService.getOrCreateTag(inputFile));
 				}
 			});
 		}
 
+		@Override
+		protected String clientEntry(String path) {
+			return tinyRemapper == null ? path : KotlinRemapperClassloader.mapClientEntry(path, tinyRemapper);
+		}
+
 		private void markClientOnlyClasses() throws IOException {
 			final Stream<Pair<String, ZipUtils.UnsafeUnaryOperator<byte[]>>> tranformers = getParameters().getClientOnlyEntries().get().stream()
+					.map(this::clientEntry)
 					.map(s -> new Pair<>(s,
 							(ZipUtils.AsmClassOperator) classVisitor -> SidedClassVisitor.CLIENT.insertApplyVisitor(null, classVisitor)
 					));

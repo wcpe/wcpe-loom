@@ -1,3 +1,5 @@
+import java.util.regex.Pattern
+
 plugins {
 	id 'java'
 	id 'maven-publish'
@@ -35,7 +37,14 @@ def runNumber = ENV.GITHUB_RUN_NUMBER ?: "9999"
 
 def isSnapshot = ENV.PR_NUM != null
 
-if (ENV.RELEASE_VERSION) {
+def localForks = providers.gradleProperty('wcpe.localForks').getOrElse('false')
+if (!(localForks in ['true', 'false'])) throw new GradleException('wcpe.localForks 只能是 true 或 false')
+if (localForks == 'true') {
+	if (ENV.RELEASE_VERSION || isSnapshot || ENV.PUBLISH_LATEST) {
+		throw new GradleException('本地联调不能覆盖发行版本、PR 版本或发布指针')
+	}
+	version = baseVersion + '.27-local-SNAPSHOT'
+} else if (ENV.RELEASE_VERSION) {
 	// 发布流程可显式指定版本号（如从 tag 推导的 1.17.3），优先于按运行号推导
 	version = ENV.RELEASE_VERSION
 } else if (!isSnapshot) {
@@ -196,6 +205,7 @@ dependencies {
 	implementation(libs.kotlin.metadata) {
 		transitive = false
 	}
+	implementation libs.protobuf.java
 
 	// Kapt integration
 	compileOnly libs.kotlin.gradle.plugin

@@ -73,6 +73,8 @@ import net.fabricmc.loom.util.service.ServiceFactory;
 import net.fabricmc.loom.util.service.ServiceType;
 import net.fabricmc.tinyremapper.IMappingProvider;
 import net.fabricmc.tinyremapper.InputTag;
+import net.fabricmc.tinyremapper.NonClassCopyMode;
+import net.fabricmc.tinyremapper.OutputConsumerPath;
 import net.fabricmc.tinyremapper.TinyRemapper;
 import net.fabricmc.tinyremapper.extension.mixin.MixinExtension;
 
@@ -268,6 +270,10 @@ public class TinyRemapperService extends Service<TinyRemapperService.Options> im
 		}
 
 		return builder.build();
+	}
+
+	public void copyNonClassFiles(OutputConsumerPath output, Path input) throws IOException {
+		KotlinRemapperClassloader.copyNonClassFiles(output, input, NonClassCopyMode.UNCHANGED, tinyRemapper, kotlinRemapperClassloader);
 	}
 
 	public InputTag getOrCreateTag(Path file) {

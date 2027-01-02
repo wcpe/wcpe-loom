@@ -37,6 +37,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.jar.Attributes;
 import java.util.jar.Manifest;
 import java.util.stream.Stream;
@@ -46,6 +47,7 @@ import org.jspecify.annotations.Nullable;
 import net.fabricmc.loom.util.Constants;
 import net.fabricmc.loom.util.FileSystemUtil;
 import net.fabricmc.loom.util.cache.AtomicFiles;
+import net.fabricmc.loom.util.kotlin.KotlinModuleIndex;
 
 public class JarSplitter {
 	private static final Attributes.Name MANIFEST_SPLIT_ENV_NAME = new Attributes.Name(Constants.Manifest.SPLIT_ENV);
@@ -149,7 +151,7 @@ public class JarSplitter {
 				throw new UnsupportedOperationException("Cannot split jar that has not been built with a split env");
 			}
 
-			final List<String> clientEntries = readClientEntries(manifest);
+			final Set<String> clientEntries = new HashSet<>(readClientEntries(manifest));
 
 			if (clientEntries.isEmpty()) {
 				throw new IllegalStateException("Expected to split jar with no client entries");
@@ -179,6 +181,11 @@ public class JarSplitter {
 					final String entryPath = relativePath.toString();
 
 					if (entryPath.equals(Constants.Manifest.PATH)) {
+						continue;
+					}
+
+					if (relativePath.getNameCount() == 2 && relativePath.startsWith("META-INF") && entryPath.endsWith(".kotlin_module")) {
+						splitModule(entry, entryPath, clientEntries, commonOutput, clientOutput);
 						continue;
 					}
 
@@ -213,6 +220,43 @@ public class JarSplitter {
 		}
 
 		return true;
+	}
+
+	/** 模块归属按真实宿主拆分，声明与门面必须都能由单侧独立读取. */
+	private static void splitModule(Path entry, String path, Set<String> clientEntries,
+			FileSystemUtil.Delegate common, FileSystemUtil.Delegate client) throws IOException {
+		final byte[] bytes = Files.readAllBytes(entry);
+		final KotlinModuleIndex index = KotlinModuleIndex.read(bytes);
+		final List<KotlinModuleIndex.Part> commonParts = new ArrayList<>();
+		final List<KotlinModuleIndex.Part> clientParts = new ArrayList<>();
+
+		for (KotlinModuleIndex.Part part : index.parts()) {
+			final boolean onClient = clientClass(entry, part.owner(), clientEntries);
+
+			if (part.facade() != null && onClient != clientClass(entry, part.facade(), clientEntries)) {
+				throw new IOException("Kotlin 多文件部件与门面不能分居两侧：" + path + " " + part);
+			}
+
+			(onClient ? clientParts : commonParts).add(part);
+		}
+
+		if (clientParts.isEmpty() || commonParts.isEmpty()) {
+			final boolean onClient = !clientParts.isEmpty() || index.parts().isEmpty() && clientEntries.contains(path);
+			writeBytes(bytes, (onClient ? client : common).getPath(path));
+		} else {
+			writeBytes(index.write(commonParts), common.getPath(path));
+			writeBytes(index.write(clientParts), client.getPath(path));
+		}
+	}
+
+	private static boolean clientClass(Path entry, String owner, Set<String> clientEntries) throws IOException {
+		final String name = owner + ".class";
+
+		if (!Files.isRegularFile(entry.getFileSystem().getPath("/", name))) {
+			throw new IOException("Kotlin 模块缺少宿主：" + entry + " -> " + owner);
+		}
+
+		return clientEntries.contains(name);
 	}
 
 	private byte[] writeWithEnvironment(Manifest in, String value) throws IOException {

@@ -98,8 +98,9 @@ import net.fabricmc.tinyremapper.TinyRemapper;
  * 再逐个 apply。这也意味着不能把它拆成 Artifact Transform。
  *
  * <h2>产出落位与共享路径的所有权</h2>
- * 产物按 Maven 仓库布局写入**构建根下的共享仓库**（{@code .gradle/loom-cache/remapped_mods}：同一构建的
- * 所有项目共用一个目录，跨工作树通过 Gradle 构建缓存复用），路径由坐标与 cache key 决定。因此「每个项目各注册一份
+ * 产物按 Maven 仓库布局写入构建根下的 {@code .gradle/loom-cache/remapped_mods}。涉及 Kotlin 声明时
+ * 按项目及有序批次隔离本地落位，相同输入通过 Gradle 构建缓存复用，避免首个项目的类路径替代其它项目。
+ * 同一目录内路径由坐标与 cache key 决定。因此「每个配置各注册一份
  * 生产者」在这里是不成立的：同一条路径上只能有一个生产者，否则两个任务会写同一个文件（Gradle 9.5 对这种
  * 重叠既不报错也不排序，后完成的覆盖先完成的），而只要有消费方按该路径取产物，
  * 隐式依赖校验就会以「uses this output of task ... without declaring an explicit or implicit dependency」
@@ -424,7 +425,7 @@ public abstract class RemapModsTask extends DefaultTask {
 				Files.createDirectories(output.getParent());
 
 				try (OutputConsumerPath outputConsumer = new OutputConsumerPath.Builder(output).build()) {
-					outputConsumer.addNonClassFiles(input, NonClassCopyMode.FIX_META_INF, remapper);
+					KotlinRemapperClassloader.copyNonClassFiles(outputConsumer, input, NonClassCopyMode.FIX_META_INF, remapper, kotlinClassloaderHolder[0]);
 
 					// 逐条重映射、逐条写回自己的路径：多条声明各有各的 jar 内路径，合成一份会把彼此覆盖。
 					//

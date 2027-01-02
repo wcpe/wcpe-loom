@@ -216,7 +216,11 @@ public class ModConfigurationRemapper {
 				if (!modDependencyOptions.getRemapContext().isPresent()) {
 					final Map<String, String> identity = remapIdentity(extension, extension.getProductionNamespaceEnum().get().toString(),
 							MappingsNamespace.NAMED.toString(), bsms, kotlinVersionOf(kotlin.get()));
-					modDependencyOptions.configureRemapContext(identity);
+					final List<Path> inputs = artifactRefs.stream()
+							.filter(ref -> metadataMap.get(ref).shouldRemap())
+							.map(ArtifactRef::path)
+							.toList();
+					modDependencyOptions.configureRemapContext(identity, project.getPath(), inputs);
 				}
 
 				final ModDependency modDependency = ModDependencyFactory.create(artifact, artifactMetadata, remappedConfig, clientRemappedConfig, modDependencyOptions, project);
@@ -284,7 +288,8 @@ public class ModConfigurationRemapper {
 		final LoomGradleExtension extension = LoomGradleExtension.get(project);
 		final String sourceNamespace = extension.getProductionNamespaceEnum().get().toString();
 		final String targetNamespace = MappingsNamespace.NAMED.toString();
-		final Path root = extension.getFiles().getRemappedModCache().toPath().toAbsolutePath().normalize();
+		final Path sharedRoot = extension.getFiles().getRemappedModCache().toPath().toAbsolutePath().normalize();
+		final Path root = modDependencies.getFirst().getOptions().outputRoot(sharedRoot);
 
 		// classpath：其余 mod 的原始 jar 提供跨 mod 的类型上下文。
 		//
@@ -386,10 +391,8 @@ public class ModConfigurationRemapper {
 	 * 指纹于是变成假冲突（同类问题的处置见 {@code ProcessedNamedMinecraftProvider} 的
 	 * {@code JarConfigurationKind}）。
 	 *
-	 * <p>刻意**不**列入的是重映射 classpath（其它 mod 的原始 jar）：解析它必须惰性（否则每次配置都要
-	 * 把所有 remap 配置解析一遍，见 {@code registerRemapTask} 的性能记录），而且多模块工程里各模块的
-	 * mod 集合本就不同——把它纳入判定会让正常工程被判成冲突。按路径复用是既有语义
-	 * （配置期由 {@code LocalMavenHelper.isReusable} 决定），这里不改变它。
+	 * <p>实际类路径保留为任务的惰性 {@code @Classpath} 输入。启用 Kotlin 时，按项目及有序批次
+	 * 分配本地根目录，避免绕过消费方的类路径快照。相对产物路径保持一致，等价批次仍可复用构建缓存。
 	 *
 	 * @param extension 所在项目的 loom 扩展
 	 * @param sourceNamespace 源命名空间（项目的生产命名空间）
@@ -408,6 +411,9 @@ public class ModConfigurationRemapper {
 		identity.put("runtimeMojang", Boolean.toString(extension.isForgeLike() && extension.getForgeProvider().usesMojangAtRuntime()));
 		identity.put("knownIndyBsms", LoomGradlePlugin.GSON.toJson(knownIndyBsms.stream().sorted().toList()));
 		identity.put("kotlinVersion", kotlinVersion);
+		if (!kotlinVersion.isEmpty()) {
+			identity.put("kotlinMetadataReaderMinimum", KotlinClasspathService.MINIMUM_READER_VERSION);
+		}
 		return Map.copyOf(identity);
 	}
 

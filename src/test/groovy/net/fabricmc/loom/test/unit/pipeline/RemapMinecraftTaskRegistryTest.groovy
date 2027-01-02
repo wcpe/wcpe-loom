@@ -34,8 +34,11 @@ import org.gradle.api.tasks.TaskProvider
 import org.gradle.testfixtures.ProjectBuilder
 import spock.lang.Specification
 
+import net.fabricmc.loom.configuration.mods.ArtifactMetadata.MixinRemapType
+import net.fabricmc.loom.configuration.mods.dependency.ModDependencyOptions
 import net.fabricmc.loom.pipeline.RemapMinecraftTask
 import net.fabricmc.loom.pipeline.RemapMinecraftTaskRegistry
+import net.fabricmc.loom.util.CacheKey
 
 /**
  * 「同一个产物路径，同一构建内只有一个生产者任务」的登记语义.
@@ -208,6 +211,49 @@ class RemapMinecraftTaskRegistryTest extends Specification {
 		error.message.contains("platform")
 		error.message.contains("neoforge")
 		!subProject.getTasks().getNames().contains("remapModsSub")
+	}
+
+	def "依赖 Kotlin 声明的产物按项目和批次在本地隔离，同批次仍复用且制品键可迁移"() {
+		given:
+		def cache = rootProject.projectDir.toPath().resolve("remapped_mods")
+		def input = cache.resolve("A.jar")
+		def neighbor = cache.resolve("B.jar")
+		def context = [platform: "fabric", kotlinVersion: "2.3.21"]
+		def options = { Project project, List<Path> inputs, Map<String, String> identity ->
+			CacheKey.create(project, ModDependencyOptions) {
+				it.mappings.set("same")
+				it.inlineRefmap.set(false)
+				it.configureRemapContext(identity, project.path, inputs)
+			}
+		}
+		def first = options(rootProject, [input], context)
+		def second = options(subProject, [input], context)
+		def variant = options(rootProject, [input, neighbor], context)
+		def key = first.artifactKey(MixinRemapType.MIXIN)
+		def output = { ModDependencyOptions scope ->
+			scope.outputRoot(cache).resolve("remapped/example/A-${key}.jar")
+		}
+		def rootOutput = output(first)
+		def subOutput = output(second)
+		def variantOutput = output(variant)
+
+		when:
+		def primary = claimBatch(rootProject, [rootOutput], context, "remapFirst")
+		def another = claimBatch(subProject, [subOutput], context, "remapSecond")
+		def next = claimBatch(rootProject, [variantOutput], context, "remapVariant")
+		def repeated = claimBatch(rootProject, [output(options(rootProject, [input], context))], context, "remapRepeated")
+
+		then:
+		primary[rootOutput].taskPath() == ":remapFirst"
+		another[subOutput].taskPath() == ":sub:remapSecond"
+		next[variantOutput].taskPath() == ":remapVariant"
+		repeated[rootOutput].taskPath() == primary[rootOutput].taskPath()
+		!rootProject.tasks.names.contains("remapRepeated")
+		variantOutput != output(options(rootProject, [neighbor, input], context))
+		key == second.artifactKey(MixinRemapType.MIXIN)
+		first.outputRoot(cache).relativize(rootOutput) == second.outputRoot(cache).relativize(subOutput)
+		options(rootProject, [input], [kotlinVersion: ""]).outputRoot(cache) == cache
+		options(subProject, [input], [kotlinVersion: ""]).outputRoot(cache) == cache
 	}
 
 	/** 共享仓库里的一条产物路径. */

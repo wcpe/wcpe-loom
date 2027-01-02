@@ -48,6 +48,7 @@ class KotlinRemapperClassloaderTest extends Specification {
 		def mockRemapper = Mock(TrRemapper)
 
 		mockRemapper.map(_) >> { args -> args[0] }
+		mockRemapper.mapMethodName(_, _, _) >> { args -> args[1] }
 		mockRemapper.mapMethodDesc(_) >> { args -> args[0] }
 
 		mockEnv.remapper >> mockRemapper
@@ -64,6 +65,8 @@ class KotlinRemapperClassloaderTest extends Specification {
 		then:
 		extension != null
 		visitor != null
+		extension.class.classLoader == classLoader
+		visitor.class.classLoader == classLoader
 
 		// Ensure that the visitor is using the kotlin version specified on the classpath.
 		visitor.runtimeKotlinVersion == KOTLIN_VERSION

@@ -25,17 +25,35 @@
 package net.fabricmc.loom.kotlin.remapping
 
 import net.fabricmc.loom.util.kotlin.KotlinMetadataTinyRemapperExtension
+import net.fabricmc.tinyremapper.OutputConsumerPath
 import net.fabricmc.tinyremapper.TinyRemapper
 import net.fabricmc.tinyremapper.api.TrClass
 import org.objectweb.asm.ClassVisitor
+import java.nio.file.Path
+
+/** 保留已有单例入口，单独提供 SPI 所需的公开无参构造器。 */
+class KotlinMetadataTinyRemapperProvider : KotlinMetadataTinyRemapperExtension by KotlinMetadataTinyRemapperExtensionImpl
 
 object KotlinMetadataTinyRemapperExtensionImpl : KotlinMetadataTinyRemapperExtension {
+    override fun moduleRemapper(inputRoot: Path): OutputConsumerPath.ResourceRemapper = KotlinModuleResourceRemapper(inputRoot)
+
     override fun insertApplyVisitor(
         cls: TrClass,
         next: ClassVisitor?,
     ): ClassVisitor = KotlinMetadataRemappingClassVisitor(cls.environment.remapper, next)
 
     override fun attach(builder: TinyRemapper.Builder) {
-        builder.extraPreApplyVisitor(this)
+        val declarations = KotlinCallableDeclarations()
+        builder.extraAnalyzeVisitor(declarations)
+        builder.extraPreApplyVisitor { cls, next ->
+            val environment = cls.environment
+            KotlinMetadataRemappingClassVisitor(
+                environment.remapper,
+                next,
+                KotlinCallableReferences(environment.remapper, environment, declarations),
+            ).apply {
+                topLevelAlias = { owner, reference -> declarations.topLevelAlias(environment, owner, reference) }
+            }
+        }
     }
 }

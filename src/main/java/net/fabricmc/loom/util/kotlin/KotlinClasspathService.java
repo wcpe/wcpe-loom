@@ -44,6 +44,8 @@ import net.fabricmc.loom.util.service.ServiceFactory;
 import net.fabricmc.loom.util.service.ServiceType;
 
 public final class KotlinClasspathService extends Service<KotlinClasspathService.Options> implements KotlinClasspath {
+	// 仅限定隔离读取器的 API 下限，项目自身的 Kotlin 插件、编译器和运行时不受影响。
+	public static final String MINIMUM_READER_VERSION = "2.3.20";
 	public static ServiceType<Options, KotlinClasspathService> TYPE = new ServiceType<>(Options.class, KotlinClasspathService.class);
 
 	public interface Options extends Service.Options {
@@ -72,6 +74,12 @@ public final class KotlinClasspathService extends Service<KotlinClasspathService
 				// Load kotlinx-metadata-jvm like this to work around: https://github.com/gradle/gradle/issues/14727
 				project.getDependencies().create("org.jetbrains.kotlin:kotlin-metadata-jvm:" + kotlinVersion)
 		);
+
+		// 新版读取器将旧式函数及属性上下文接收者转换为上下文参数，并按输入元数据版本写回。
+		for (String module : new String[] {"kotlin-stdlib", "kotlin-metadata-jvm"}) {
+			detachedConfiguration.getDependencyConstraints().add(project.getDependencies().getConstraints()
+					.create("org.jetbrains.kotlin:" + module + ":" + MINIMUM_READER_VERSION));
+		}
 
 		return TYPE.create(project, options -> {
 			options.getClasspath().from(detachedConfiguration);

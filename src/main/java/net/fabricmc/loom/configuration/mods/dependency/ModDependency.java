@@ -98,7 +98,7 @@ public abstract sealed class ModDependency permits SplitModDependency, SimpleMod
 	 */
 	protected LocalMavenHelper createMavenHelper(Project project, @Nullable String type) {
 		final LoomGradleExtension extension = LoomGradleExtension.get(project);
-		final Path root = extension.getFiles().getRemappedModCache().toPath();
+		final Path root = options.outputRoot(extension.getFiles().getRemappedModCache().toPath());
 		final String fullName = getName() + (type != null ? "-" + type : "");
 		return new LocalMavenHelper(getGroup(), fullName, this.version, this.classifier, root, getSnapshotVersion());
 	}

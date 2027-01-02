@@ -31,26 +31,22 @@ import org.objectweb.asm.MethodVisitor
 import org.objectweb.asm.Opcodes
 import org.objectweb.asm.Type
 import org.objectweb.asm.commons.Remapper
+import org.objectweb.asm.tree.MethodNode
 
-class KotlinMetadataRemappingClassVisitor(
+class KotlinMetadataRemappingClassVisitor internal constructor(
     private val remapper: Remapper,
     next: ClassVisitor?,
+    private val callables: KotlinCallableReferences,
 ) : ClassVisitor(Opcodes.ASM9, next) {
+    constructor(remapper: Remapper, next: ClassVisitor?) : this(remapper, next, KotlinCallableReferences(remapper))
+
     companion object {
         val ANNOTATION_DESCRIPTOR: String = Type.getDescriptor(Metadata::class.java)
-        private val KOTLIN_PROPERTY_REFERENCE_IMPLS =
-            setOf(
-                "kotlin/jvm/internal/PropertyReference0Impl",
-                "kotlin/jvm/internal/PropertyReference1Impl",
-                "kotlin/jvm/internal/PropertyReference2Impl",
-                "kotlin/jvm/internal/MutablePropertyReference0Impl",
-                "kotlin/jvm/internal/MutablePropertyReference1Impl",
-                "kotlin/jvm/internal/MutablePropertyReference2Impl",
-            )
     }
 
     var className: String? = null
-    private var propertyReferenceImpl = false
+    internal var topLevelAlias: ((String, KotlinAliasReference) -> String)? = null
+    private var referenceClass: String? = null
 
     override fun visit(
         version: Int,
@@ -61,7 +57,7 @@ class KotlinMetadataRemappingClassVisitor(
         interfaces: Array<out String>?,
     ) {
         this.className = name
-        this.propertyReferenceImpl = superName in KOTLIN_PROPERTY_REFERENCE_IMPLS
+        referenceClass = superName?.takeIf(callables::isReference)
         super.visit(version, access, name, signature, superName, interfaces)
     }
 
@@ -73,7 +69,13 @@ class KotlinMetadataRemappingClassVisitor(
 
         if (descriptor == ANNOTATION_DESCRIPTOR && result != null) {
             try {
-                result = KotlinClassMetadataRemappingAnnotationVisitor(remapper, result, className)
+                val owner = requireNotNull(className)
+                result =
+                    KotlinClassMetadataRemappingAnnotationVisitor(remapper, result, owner).apply {
+                        onMetadata = { callables.declareLocals(owner, it) }
+                        fieldOwner = callables::fieldOwner
+                        topLevelAlias = this@KotlinMetadataRemappingClassVisitor.topLevelAlias
+                    }
             } catch (e: Exception) {
                 throw RuntimeException("Failed to remap Kotlin metadata annotation in class $className", e)
             }
@@ -88,44 +90,29 @@ class KotlinMetadataRemappingClassVisitor(
         descriptor: String?,
         signature: String?,
         exceptions: Array<out String>?,
-    ): MethodVisitor {
-        val next = super.visitMethod(access, name, descriptor, signature, exceptions)
+    ): MethodVisitor? {
+        val next = super.visitMethod(access, name, descriptor, signature, exceptions) ?: return null
+        if (className?.startsWith("kotlin/jvm/internal/") == true) return next
 
-        if (!propertyReferenceImpl || name != "<init>") {
-            return next
-        }
-
-        return object : MethodVisitor(api, next) {
-            override fun visitLdcInsn(value: Any?) {
-                if (value is String) {
-                    remapPropertyReferenceSignature(value)?.let {
-                        super.visitLdcInsn(it)
-                        return
-                    }
+        // 普通方法只缓冲当前方法体。SAM 包装器的引用构造器也可能位于 getFunctionDelegate 等非构造方法中。
+        return object : MethodNode(Opcodes.ASM9, access, name, descriptor, signature, exceptions) {
+            override fun visitEnd() {
+                if (referenceClass?.contains("PropertyReference") == true) {
+                    callables.deferPropertyMethod(this, next)
+                    return
                 }
-
-                super.visitLdcInsn(value)
+                callables.remapConstructors(requireNotNull(className), this)
+                if (referenceClass != null && callables.deferGetter(this, next)) return
+                accept(next)
             }
         }
     }
 
+    override fun visitEnd() {
+        referenceClass?.let { callables.finish(requireNotNull(className), it) }
+        super.visitEnd()
+    }
+
     @VisibleForTesting
     fun getRuntimeKotlinVersion(): String = KotlinVersion.CURRENT.toString()
-
-    private fun remapPropertyReferenceSignature(signature: String): String? {
-        val descriptorStart = signature.indexOf('(')
-
-        if (descriptorStart <= 0) {
-            return null
-        }
-
-        val methodDescriptor = signature.substring(descriptorStart)
-
-        return try {
-            Type.getMethodType(methodDescriptor)
-            signature.substring(0, descriptorStart) + remapper.mapMethodDesc(methodDescriptor)
-        } catch (_: IllegalArgumentException) {
-            null
-        }
-    }
 }
