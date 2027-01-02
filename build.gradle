@@ -553,7 +553,8 @@ publishing {
 	}
 
 	publications { pubs ->
-		if (!isSnapshot && !ENV.EXPERIMENTAL) {
+		if (ENV.RELEASE_VERSION && !isSnapshot && !ENV.EXPERIMENTAL && ENV.IS_PRERELEASE != 'true'
+				&& project.version.toString().matches(Pattern.quote(baseVersion) + '\\.[0-9]+')) {
 			// 只保留稳定线的指针版本（随每次发布覆盖）：
 			//   1.17-latest  —— 稳定线指针，仅正式版发布时更新
 			//
